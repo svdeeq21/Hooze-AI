@@ -1,4 +1,6 @@
 // Typed client for the hooze-core operator API. The operator key lives in sessionStorage only (cleared when the tab closes).
+import type { FeedApi, FeedGuide, FeedKey, FeedOverview, NewFeedKey } from "./websiteFeed";
+
 export type Session = { baseUrl: string; key: string };
 const SK = "hooze.operator.session";
 
@@ -51,7 +53,7 @@ export interface Tenant { id: string; slug: string; name: string; status: "onboa
 export interface TenantRow extends Tenant { channels: number; active_version: number | null; conversations: number; handoff: number }
 export interface Channel { id: string; kind: string; instance_name: string; status: string; base_url: string | null; connection: string; webhook_url: string }
 export type KeyRole = "admin" | "staff" | "viewer";
-export interface ApiKeyRow { id: string; label: string; role?: KeyRole; revoked_at: string | null; created_at: string }
+export interface ApiKeyRow { id: string; label: string; role?: KeyRole; revoked_at: string | null; created_at: string; expires_at?: string | null; last_used_at?: string | null }
 export interface MediaCleanup { dry_run: boolean; listed: number; in_use: number; too_new: number; deleted: number; would_delete: string[]; skipped: string }
 export interface MergeReport { dry_run: boolean; customers_with_duplicates: number; conversations_removed: number }
 export interface ErasePreview { dry_run: boolean; messages: number; conversations: number; bookings: number; queued_webhooks: number; orders_kept_but_scrubbed: number }
@@ -139,7 +141,8 @@ export const api = {
   tenant: (id: string) => get<TenantDetail>(PT(id)),
   createTenant: (slug: string, name: string) => post<{ tenant: Tenant; api_key: string }>("/v1/platform/tenants", { slug, name }),
   patchTenant: (id: string, b: { status?: "active" | "suspended"; name?: string }) => patch<{ tenant: Tenant }>(PT(id), b),
-  createKey: (id: string, label: string, role: KeyRole = "staff") => post<{ id: string; api_key: string; role: KeyRole }>(`${PT(id)}/api-keys`, { label, role }),
+  createKey: (id: string, label: string, role: KeyRole = "staff", expiresInDays?: number) =>
+    post<{ id: string; api_key: string; role: KeyRole; expires_at: string | null }>(`${PT(id)}/api-keys`, { label, role, ...(expiresInDays ? { expires_in_days: expiresInDays } : {}) }),
   cleanupMedia: (id: string, dry_run: boolean) => post<MediaCleanup>(`${PT(id)}/media/cleanup?dry_run=${dry_run}`),
   mergeChats: (id: string, dry_run: boolean) => post<MergeReport>(`${PT(id)}/conversations/merge?dry_run=${dry_run}`),
   reindex: (id: string) => post<ReindexResult>(`/v1/platform/embeddings/reindex?tenant_id=${id}`),
@@ -202,6 +205,13 @@ export const api = {
     post<{ user: PortalAccount; invite_path: string; expires_in_days: number }>(`${PT(id)}/users`, b),
   portalUserLink: (id: string, uid: string, kind: "invite" | "reset") => post<{ path: string }>(`${PT(id)}/users/${uid}/${kind}-link`),
   enableListings: (id: string, import_offerings = true) => post<{ imported: number; skipped: number; inventory_source: string }>(`${PT(id)}/listings/enable`, { preset: "real_estate", import_offerings }),
+  // the website listings feed, set up by Hooze for a client
+  websiteFeed: (id: string): FeedApi => ({
+    overview: () => get<FeedOverview>(`${PT(id)}/website-feed`),
+    createKey: (label: string) => post<NewFeedKey>(`${PT(id)}/website-feed/keys`, { label }),
+    revokeKey: (kid: string) => del<{ item: FeedKey }>(`${PT(id)}/website-feed/keys/${kid}`),
+    guide: () => get<FeedGuide>(`${PT(id)}/website-feed/guide`),
+  }),
 };
 export interface PortalAccount { id: string; email: string; name: string | null; role: "owner" | "admin" | "agent" | "viewer"; is_active: boolean; invited: boolean; last_login_at: string | null; created_at: string }
 

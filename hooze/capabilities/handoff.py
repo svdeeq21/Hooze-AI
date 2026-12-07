@@ -14,6 +14,7 @@ Fixes carried in:
 """
 from __future__ import annotations
 import re
+from datetime import datetime, timedelta
 from typing import Optional
 from pydantic import BaseModel
 
@@ -32,7 +33,28 @@ DEFAULT_HUMAN_PATTERNS = [
 
 
 
-async def set_ai_paused(db, contact_id: str, paused: bool, *, conversation_id: Optional[str] = None) -> None:
+DEFAULT_HANDBACK_HOURS = 24.0
+
+
+def _hours_text(h: float) -> str:
+    h = float(h)
+    if h >= 48 and h % 24 == 0:
+        return f"{int(h // 24)} days"
+    return f"{h:g} hour{'' if h == 1 else 's'}"
+
+
+async def handback_hours(db) -> float:
+    """How long the team can stay silent in a chat they took over before the assistant answers the customer again (audit HZ-013).
+    The agency sets it in the portal (Settings, stored with the hand-off contact); 0 = never. Without a setting: 24 hours."""
+    try:
+        row = first(await db.table("agency_settings").select("escalation").limit(1).execute())
+        v = ((row or {}).get("escalation") or {}).get("handback_hours")
+        return max(0.0, float(v)) if v is not None and str(v).strip() != "" else DEFAULT_HANDBACK_HOURS
+    except Exception:
+        return DEFAULT_HANDBACK_HOURS
+
+
+async def set_ai_paused(db, contact_id: str, paused: bool, *, conversation_id: Optional[str] = None, note: Optional[str] = None) -> None:
     """Pause/resume the assistant for a contact. Two rows hold this state (`contacts.ai_paused` and `conversations.status`); they cannot be
     one transaction here. The pipeline treats a customer as paused if EITHER says so, so a half-done change is never a customer who is
     "resumed" but unanswered by accident: it is simply still paused. What goes wrong is the HUMAN being misled, so:
@@ -49,6 +71,15 @@ async def set_ai_paused(db, contact_id: str, paused: bool, *, conversation_id: O
     else:
         await conv().execute()
         await db.table("contacts").update({"ai_paused": False}).eq("id", contact_id).execute()
+    if note:
+        # A dated line in the chat: what a person reading it sees, and when the team took over (the automatic hand-back counts from it).
+        ids = [conversation_id] if conversation_id else [r["id"] for r in ((await db.table("conversations").select("id").eq("contact_id", contact_id).execute()).data or [])]
+        for cid in ids:
+            try:
+                await db.table("messages").insert({"conversation_id": cid, "direction": "outbound", "sender_type": "system", "content": note,
+                                                   "content_type": "system", "meta": {"kind": "takeover" if paused else "handback"}}).execute()
+            except Exception:
+                pass                                   # the note is a courtesy; the pause itself is done
 
 
 class _NoArgs(BaseModel):
@@ -88,6 +119,44 @@ class HandoffCapability(Capability):
         if leads:
             await leads.on_escalation(turn, reason)           # portal: urgent lead + in-app notification (best-effort)
 
+    async def maybe_hand_back(self, turn) -> bool:
+        """A customer writes into a chat the team took over, and the team has said nothing for `handback_hours`: the person handled it and
+        moved on, or never got to it. Either way a returning customer must not meet silence (audit HZ-013). The assistant takes the chat
+        back, the chat records it, and the team is told (WhatsApp + portal) so they can take over again in one tap. Returns True if resumed."""
+        hours = await handback_hours(turn.db)
+        if hours <= 0:
+            return False
+        rows = (await turn.db.table("messages").select("sender_type, created_at, meta").eq("conversation_id", turn.conversation["id"])
+                .eq("direction", "outbound").order("created_at", desc=True).limit(20).execute()).data or []
+        # the team's last word: a person's reply, the hand-off/takeover note, or (chats paused before notes existed) the last reply before it.
+        # The assistant's own "I've passed that on" acknowledgements while waiting never count.
+        last = next((m for m in rows if (m.get("meta") or {}).get("kind") != "handoff_ack"), None)
+        if not last:
+            return False
+        try:
+            quiet = turn.now - datetime.fromisoformat(str(last["created_at"]))
+        except ValueError:
+            return False
+        if quiet < timedelta(hours=hours):
+            return False
+        try:
+            await set_ai_paused(turn.db, turn.contact["id"], False, conversation_id=turn.conversation["id"],
+                                note=f"The assistant took the chat back: no reply from the team for {_hours_text(hours)}.")
+        except Exception as e:
+            await turn.events.error("HANDOFF_TOGGLE_FAILED", tenant_id=turn.tenant_id, conversation=turn.conversation["id"], paused=False, error=str(e)[:200])
+            return False
+        turn.contact["ai_paused"] = False
+        turn.conversation["status"] = "active"
+        await turn.events.info("HANDOFF_AUTO_RESUMED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, ref_type="conversation",
+                               ref_id=turn.conversation["id"], quiet_hours=round(quiet.total_seconds() / 3600, 1))
+        name = turn.contact.get("display_name") or ("+" + turn.contact.get("phone", ""))
+        await self.ctx.outbox.notify_staff(f"🔔 {name} (+{turn.contact['phone']}) wrote again after {_hours_text(hours)} with no reply from the team, "
+                                           f"so the assistant has taken the chat back.\nReply PAUSE {turn.contact['phone']} to take over again.")
+        leads = (turn.capabilities or {}).get("leads")
+        if leads:
+            await leads.on_hand_back(turn)
+        return True
+
     async def gate(self, turn) -> Optional[GateResult]:
         if any(re.search(p, turn.text, re.I) for p in self._patterns()):
             await self.escalate(turn, "HUMAN_REQUESTED")
@@ -108,7 +177,7 @@ class HandoffCapability(Capability):
             if not row:
                 return f"No contact found for {phone}."
             try:
-                await set_ai_paused(self.ctx.db, row["id"], paused)
+                await set_ai_paused(self.ctx.db, row["id"], paused, note="The team took over this chat." if paused else "The team handed the chat back to the assistant.")
             except Exception as e:
                 await self.ctx.events.error("HANDOFF_TOGGLE_FAILED", tenant_id=self.ctx.tenant_id, contact=phone[:6] + "****", paused=paused, error=str(e)[:200])
                 return f"⚠️ I couldn't {'pause' if paused else 'resume'} the assistant for {phone} — nothing was confirmed. Please send the same message again."

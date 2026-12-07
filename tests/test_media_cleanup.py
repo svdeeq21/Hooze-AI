@@ -155,7 +155,7 @@ async def test_the_delete_endpoint_demands_suspension_and_the_slug_then_removes_
 async def test_if_the_files_cannot_be_deleted_the_client_is_kept(food_world):
     w, st = await world_with_menu_photos(food_world)
     from hooze.media.storage import MediaStorageError
-    async def boom(paths): raise MediaStorageError("down")
+    async def boom(paths, **_): raise MediaStorageError("down")
     st.delete = boom
     await put(st, w.tid, "a.jpg")
     slug = next(t for t in w.db.rows("tenants") if t["id"] == w.tid)["slug"]

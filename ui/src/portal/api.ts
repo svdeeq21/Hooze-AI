@@ -2,6 +2,7 @@
 // The token lives in sessionStorage (gone when the tab closes) unless the person ticked "Keep me signed in", then localStorage.
 // Every permission is enforced by the server; the UI only hides what a role can't do.
 import { ApiError } from "../lib/api";
+import type { FeedApi, FeedGuide, FeedKey, FeedOverview, NewFeedKey } from "../lib/websiteFeed";
 
 export type Role = "owner" | "admin" | "agent" | "viewer";
 export interface PortalSession { baseUrl: string; token: string; remember: boolean }
@@ -59,8 +60,8 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   try {
     res = await fetch(s.baseUrl + path, {
       method,
-      headers: { authorization: `Bearer ${s.token}`, "ngrok-skip-browser-warning": "1", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { authorization: `Bearer ${s.token}`, "ngrok-skip-browser-warning": "1", ...(body !== undefined && !(body instanceof FormData) ? { "content-type": "application/json" } : {}) },
+      body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
     });
   } catch {
     throw new ApiError(0, "Can't reach Hooze right now. Check your connection and try again.");
@@ -76,6 +77,7 @@ const get = <T,>(p: string) => req<T>("GET", p);
 const post = <T,>(p: string, b: unknown = {}) => req<T>("POST", p, b);
 const put = <T,>(p: string, b: unknown) => req<T>("PUT", p, b);
 const patch = <T,>(p: string, b: unknown) => req<T>("PATCH", p, b);
+const del = <T,>(p: string) => req<T>("DELETE", p);
 const qs = (o: Record<string, string | number | boolean | undefined | null>) =>
   new URLSearchParams(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => [k, String(v)])).toString();
 
@@ -91,13 +93,19 @@ export interface Branding {
   categories: string[]; item_types: string[]; attributes: Attribute[]; features: string[];
 }
 export interface Me { user: PortalUser; tenant: { id: string; name: string; slug: string; status: string }; permissions: string[]; branding: Branding }
+/** A team-only document on a listing (title deed, survey plan, ID): private storage, opened through a short-lived link. */
+export interface ListingDocument { id: string; name: string; content_type: string; bytes: number; uploaded_by: string | null; uploaded_by_name?: string | null; created_at: string }
 export interface ContactRef { id: string; phone: string; name: string | null; ai_paused?: boolean | null; opted_out?: boolean | null }
 
 export type ListingStatus = "available" | "unavailable" | "reserved" | "sold" | "rented" | "archived";
 export interface Listing {
   id: string; ref: string; title: string; description: string; category: string | null; item_type: string | null; status: ListingStatus;
   price_minor: number | null; currency: string; price_period: "total" | "year" | "month" | "week" | "night" | null; location: string | null; city: string | null;
-  attributes: Record<string, string | number | boolean | null>; features: string[]; media: { type: string; url: string }[]; url: string | null;
+  attributes: Record<string, string | number | boolean | null>; features: string[]; url: string | null;
+  /** A photo the website feed couldn't copy has no `url` (it is never shown); `source_url` marks photos that came from the website. */
+  media: { type: string; url?: string; source_url?: string; pending?: boolean; failed?: boolean; error?: string }[];
+  /** Where the listing is managed: typed in the portal, imported, or sent by the agency's website (migration 0014; absent before it). */
+  source?: "portal" | "import" | "website";
   internal_notes: string | null; assigned_user_id: string | null; assignee: string | null; status_changed_at: string | null; created_at: string; updated_at: string;
 }
 export type ListingInput = Partial<Omit<Listing, "id" | "assignee" | "created_at" | "updated_at" | "status_changed_at">> & { title: string };
@@ -133,9 +141,15 @@ export interface Message { id: string; direction: "inbound" | "outbound"; sender
 export interface Agent extends PortalUser { open_leads: number; upcoming_inspections: number }
 export interface AgencySettings {
   inspection_hours: Record<string, [string, string] | null>; slot_minutes: number; holidays: { date: string; label: string }[];
-  closure: { from: string; to: string; message: string } | null; escalation: { name?: string; phone?: string; email?: string }; auto_assign: boolean;
+  closure: { from: string; to: string; message: string } | null; escalation: { name?: string; phone?: string; email?: string; handback_hours?: number }; auto_assign: boolean;
+  /** Hours of team silence in a chat they took over before the assistant answers the customer again; 0 = never. Sent on save. */
+  handback_hours?: number;
+  /** Minutes a customer may wait in a chat the team took over before the team is reminded; 0 = off. Sent on save. */
+  reply_target_minutes?: number;
 }
-export interface SettingsResponse { settings: AgencySettings; business_hours: Record<string, string[] | null>; assistant_mode: string | null; staff_alert_numbers: number }
+export interface SettingsResponse { settings: AgencySettings; handback_hours: number; reply_target_minutes: number; business_hours: Record<string, string[] | null>; assistant_mode: string | null; staff_alert_numbers: number }
+export interface WhatsAppNumber { id: string; label: string; connection: "connected" | "connecting" | "disconnected" | "unknown"; added_at: string | null }
+export interface WhatsAppQr { connected: boolean; qr_base64: string | null; pairing_code: string | null }
 export interface Notification { id: string; kind: string; title: string; body: string | null; link: string | null; user_id: string | null; created_at: string; read: boolean }
 export interface AuditRow { id: number; action: string; entity_type: string | null; entity_id: string | null; data: Record<string, unknown> | null; actor_type: string; actor_name: string | null; created_at: string }
 export interface Page<T> { items: T[]; total: number; page?: number }
@@ -156,11 +170,24 @@ export const portal = {
 
   overview: () => get<Overview>("/v1/portal/overview"),
 
+  /** The agency's WhatsApp link (owners and admins). Only the connection state: no server address or key. */
+  whatsapp: () => get<{ numbers: WhatsAppNumber[] }>("/v1/portal/whatsapp"),
+  whatsappReconnect: (id: string) => post<WhatsAppQr>(`/v1/portal/whatsapp/${id}/reconnect`),
+  whatsappQr: (id: string) => get<WhatsAppQr>(`/v1/portal/whatsapp/${id}/qr`),
+
   listings: (q: { status?: string; category?: string; q?: string; page?: number; page_size?: number }) => get<Page<Listing>>(`/v1/portal/listings?${qs(q)}`),
   listing: (id: string) => get<ListingDetail>(`/v1/portal/listings/${id}`),
+  listingDocuments: (id: string) => get<{ items: ListingDocument[] }>(`/v1/portal/listings/${id}/documents`).then((r) => r.items),
+  /** A photo or MP4 video for a listing. Returns the public link to keep on the listing (it is attached when the listing is saved). */
+  uploadListingMedia: (file: File) => { const fd = new FormData(); fd.append("file", file); return post<{ url: string; type: "image" | "video"; bytes: number; original_bytes: number }>("/v1/portal/listings/media", fd); },
+  uploadListingDocument: (id: string, file: File) => { const fd = new FormData(); fd.append("file", file); return post<ListingDocument>(`/v1/portal/listings/${id}/documents`, fd); },
+  listingDocumentLink: (id: string, docId: string) => get<{ url: string; expires_in: number }>(`/v1/portal/listings/${id}/documents/${docId}/link`),
+  deleteListingDocument: (id: string, docId: string) => del<{ deleted: boolean }>(`/v1/portal/listings/${id}/documents/${docId}`),
   createListing: (b: ListingInput) => post<Listing>("/v1/portal/listings", b),
   updateListing: (id: string, b: Partial<ListingInput>) => patch<Listing>(`/v1/portal/listings/${id}`, b),
   setListingStatus: (id: string, status: ListingStatus, note?: string) => post<Listing>(`/v1/portal/listings/${id}/status`, { status, note: note || null }),
+  /** An Excel workbook's sheets as rows of text (nothing is saved; the import is still bulkListings). */
+  readWorkbook: (file: File) => { const fd = new FormData(); fd.append("file", file); return post<{ sheets: { name: string; rows: string[][]; truncated: boolean }[] }>("/v1/portal/listings/import/xlsx", fd); },
   bulkListings: (items: ListingInput[]) => post<{ created: number; updated: number; errors: string[] }>("/v1/portal/listings/bulk", { items }),
 
   leads: (q: { stage?: string; assigned?: string; priority?: string; page?: number; page_size?: number }) => get<Page<Lead>>(`/v1/portal/leads?${qs(q)}`),
@@ -169,6 +196,8 @@ export const portal = {
     patch<Lead>(`/v1/portal/leads/${id}`, b),
   addNote: (id: string, text: string) => post<{ ok: boolean }>(`/v1/portal/leads/${id}/notes`, { text }),
 
+  /** Inspections with a date in [start, end): confirmed, done and no-show ones on their date; waiting requests on the date the customer suggested. */
+  inspectionsCalendar: (start: string, end: string, mine = false) => get<{ items: Inspection[]; truncated: boolean }>(`/v1/portal/inspections/calendar?${qs({ start, end, mine: mine || undefined })}`),
   inspections: (view: "pending" | "upcoming" | "past" | "cancelled" | "all", mine = false) => get<Page<Inspection>>(`/v1/portal/inspections?${qs({ view, mine: mine || undefined })}`),
   schedule: (id: string, reschedule: boolean, b: { scheduled_at: string; duration_minutes: number; assigned_user_id?: string | null; notes?: string | null; ignore_hours?: boolean }) =>
     post<Booking>(`/v1/portal/inspections/${id}/${reschedule ? "reschedule" : "confirm"}`, b),
@@ -189,14 +218,23 @@ export const portal = {
   saveSettings: (s: AgencySettings) => put<{ settings: AgencySettings }>("/v1/portal/settings", s),
   /** Change part of the agency settings. Re-reads first, so a page never writes back stale values it didn't touch. */
   patchSettings: async (p: Partial<AgencySettings>) => {
-    const cur = (await get<SettingsResponse>("/v1/portal/settings")).settings;
-    const { inspection_hours, slot_minutes, holidays, closure, escalation, auto_assign } = { ...cur, ...p };
-    return put<{ settings: AgencySettings }>("/v1/portal/settings", { inspection_hours, slot_minutes, holidays, closure, escalation, auto_assign });
+    const r = await get<SettingsResponse>("/v1/portal/settings");
+    const { inspection_hours, slot_minutes, holidays, closure, escalation, auto_assign, handback_hours, reply_target_minutes } =
+      { ...r.settings, handback_hours: r.handback_hours, reply_target_minutes: r.reply_target_minutes, ...p };
+    return put<{ settings: AgencySettings }>("/v1/portal/settings", { inspection_hours, slot_minutes, holidays, closure, escalation, auto_assign, handback_hours, reply_target_minutes });
   },
 
   notifications: (unread = false) => get<{ items: Notification[]; unread: number }>(`/v1/portal/notifications?${qs({ unread: unread || undefined })}`),
   readNotification: (id: string | "all") => post<{ ok: boolean; marked: number }>(`/v1/portal/notifications/${id}/read`),
   audit: (limit = 100) => get<{ items: AuditRow[] }>(`/v1/portal/audit?limit=${limit}`).then((r) => r.items),
+
+  // the website listings feed (managers only): keys for the agency's web developer, the guide, the delivery history
+  websiteFeed: {
+    overview: () => get<FeedOverview>("/v1/portal/website-feed"),
+    createKey: (label: string) => post<NewFeedKey>("/v1/portal/website-feed/keys", { label }),
+    revokeKey: (id: string) => del<{ item: FeedKey }>(`/v1/portal/website-feed/keys/${id}`),
+    guide: () => get<FeedGuide>("/v1/portal/website-feed/guide"),
+  } satisfies FeedApi,
 };
 
 /** "/accept-invite#token=…" from the API -> a full link on THIS site (the portal and the operator console are one app). */

@@ -70,8 +70,10 @@ async def purge_events(pdb, days: int, now, *, batch: int = 1000, max_batches: i
 
 
 class Maintenance:
-    def __init__(self, inbox, pdb, adapters, events, settings, clock):
+    def __init__(self, inbox, pdb, adapters, events, settings, clock, configs=None):
         self.inbox, self.pdb, self.adapters, self.events, self.s, self.clock = inbox, pdb, adapters, events, settings, clock
+        self.configs = configs                                   # for staff WhatsApp alerts (staff numbers live in each tenant's config)
+        self._last_reply_check: Optional[float] = None
         self._down: dict = {}
         self._last_channel_check: Optional[float] = None
         self._last_purge: Optional[float] = None
@@ -94,6 +96,13 @@ class Maintenance:
                 out["channels"] = await check_channels(self.pdb, self.adapters, self.events, self._down, now, self.s.channel_reemit_seconds)
             except Exception as e:
                 await self.events.error("MAINTENANCE_STEP_FAILED", step="channels", error=describe_exc(e))
+        if self._last_reply_check is None or now - self._last_reply_check >= getattr(self.s, "reply_check_interval_seconds", 60):
+            self._last_reply_check = now
+            try:
+                from hooze.portal.reply_watch import check_waiting
+                out["replies"] = await check_waiting(self.pdb, self.adapters, self.events, self.clock(), configs=self.configs)
+            except Exception as e:
+                await self.events.error("MAINTENANCE_STEP_FAILED", step="reply_watch", error=describe_exc(e))
         if self._last_purge is None or now - self._last_purge >= 3600:
             self._last_purge = now
             try:

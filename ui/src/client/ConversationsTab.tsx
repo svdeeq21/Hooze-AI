@@ -3,12 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Conversation, type Draft, type Message } from "../lib/api";
 import { ago, cx, errMsg, when } from "../lib/util";
 import { Badge, Button, Empty, ErrorBox, Loading, StatusBadge, Textarea, useToast } from "../components/ui";
+import { live } from "../lib/poll";
 
 export default function ConversationsTab({ id }: { id: string }) {
   const [sel, setSel] = useState<string | null>(null);
   const [onlyHuman, setOnlyHuman] = useState(false);
-  const q = useQuery({ queryKey: ["conversations", id], queryFn: () => api.conversations(id), refetchInterval: 5000 });
-  const drafts = useQuery({ queryKey: ["drafts", id], queryFn: () => api.drafts(id), refetchInterval: 5000 });
+  const q = useQuery({ queryKey: ["conversations", id], queryFn: () => api.conversations(id), ...live(5000) });
+  const drafts = useQuery({ queryKey: ["drafts", id], queryFn: () => api.drafts(id), ...live(5000) });
   const waiting = new Map<string, number>();
   for (const d of drafts.data ?? []) waiting.set(d.conversation_id, (waiting.get(d.conversation_id) ?? 0) + 1);
   if (q.isLoading) return <Loading />;
@@ -48,7 +49,7 @@ function Thread({ id, cid }: { id: string; cid: string }) {
   const qc = useQueryClient();
   const [text, setText] = useState("");
   const end = useRef<HTMLDivElement>(null);
-  const q = useQuery({ queryKey: ["messages", id, cid], queryFn: () => api.messages(id, cid), refetchInterval: 4000 });
+  const q = useQuery({ queryKey: ["messages", id, cid], queryFn: () => api.messages(id, cid), ...live(4000) });
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [q.data?.messages.length]);
   const refresh = () => { qc.invalidateQueries({ queryKey: ["messages", id, cid] }); qc.invalidateQueries({ queryKey: ["conversations", id] }); qc.invalidateQueries({ queryKey: ["stats", id] }); };
   const send = useMutation({ mutationFn: () => api.sendHuman(id, cid, text.trim()), onSuccess: () => { setText(""); toast("ok", "Sent. The assistant is paused for this customer."); refresh(); }, onError: (e) => toast("bad", errMsg(e)) });
@@ -89,7 +90,7 @@ function Thread({ id, cid }: { id: string; cid: string }) {
 function Drafts({ id, cid, onDone }: { id: string; cid: string; onDone: () => void }) {
   const toast = useToast();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["drafts", id, cid], queryFn: () => api.drafts(id, cid), refetchInterval: 4000 });
+  const q = useQuery({ queryKey: ["drafts", id, cid], queryFn: () => api.drafts(id, cid), ...live(4000) });
   const [editing, setEditing] = useState<Record<string, string>>({});
   const done = () => { qc.invalidateQueries({ queryKey: ["drafts", id] }); onDone(); };
   const send = useMutation({ mutationFn: (d: Draft) => api.sendDraft(id, d.id, editing[d.id]), onSuccess: (r) => { toast("ok", r.edited ? "Sent with your changes." : "Sent."); done(); }, onError: (e) => toast("bad", errMsg(e)) });

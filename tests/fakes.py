@@ -5,7 +5,7 @@ one-CART-per-contact, one-PAYMENT_PENDING-per-contact, unique payment reference,
 so tests exercise the invariants the application relies on instead of a fake that accepts anything.
 """
 from __future__ import annotations
-import math, re, uuid, zlib
+import functools, math, re, uuid, zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
@@ -34,8 +34,21 @@ UNIQUES: dict[str, list[tuple[tuple, Optional[Callable]]]] = {
     "user_sessions": [(("token_hash",), None)],
     "auth_tokens": [(("token_hash",), None)],
     "listings": [(("tenant_id", "ref"), None)],
-    "leads": [(("tenant_id", "contact_id"), None)],
+    "leads": [(("tenant_id", "contact_id"), lambda r: r.get("stage") not in ("won", "lost"))],     # migrations/0012: one OPEN lead per customer
     "agency_settings": [(("tenant_id",), None)],
+    # migrations/0014
+    "listing_feed_keys": [(("key_hash",), None)],
+    "listing_feed_log": [(("tenant_id", "idempotency_key"), lambda r: r.get("idempotency_key") is not None)],
+}
+
+
+COLUMN_DEFAULTS: dict[str, dict] = {
+    # migrations/0012
+    "orders": {"receipt_sent_at": None, "receipt_attempts": 0},
+    "api_keys": {"expires_at": None, "last_used_at": None},
+    # migrations/0014
+    "listings": {"source": "portal", "source_updated_at": None, "source_status": None},
+    "listing_feed_keys": {"last_used_at": None, "revoked_at": None},
 }
 
 
@@ -48,6 +61,14 @@ class Clock:
 
 class Result:
     def __init__(self, data, count=None): self.data, self.count = data, count
+
+
+@functools.lru_cache(maxsize=4096)
+def _or_compiled(part: str):
+    col, op, val = part.split(".", 2)
+    if op == "ilike":                                       # PostgREST's or-syntax uses * for the % wildcard
+        return col, op, re.compile(re.escape(val.lower()).replace(r"\*", ".*"), re.S)
+    return col, op, val.lower()
 
 
 class FakeQuery:
@@ -64,6 +85,7 @@ class FakeQuery:
     def neq(self, c, v): self._filters.append((c, "neq", v)); return self
     def in_(self, c, v): self._filters.append((c, "in", list(v))); return self
     def ilike(self, c, pattern): self._filters.append((c, "ilike", pattern)); return self
+    def or_(self, filters, **_): self._filters.append(("", "or", filters)); return self      # PostgREST "col.op.value,col.op.value"
     def is_(self, c, v): self._filters.append((c, "is", v)); return self
     def lt(self, c, v): self._filters.append((c, "lt", v)); return self
     def lte(self, c, v): self._filters.append((c, "lte", v)); return self
@@ -81,6 +103,7 @@ class FakeQuery:
             if op == "in" and x not in v: return False
             if op == "ilike" and not re.fullmatch(re.escape(str(v).lower()).replace("%", ".*").replace("_", "."), str(x or "").lower(), re.S): return False
             if op == "is" and not ((v in (None, "null") and x is None) or (v not in (None, "null") and x is not None)): return False
+            if op == "or" and not any(self._or_part(row, part) for part in v.split(",")): return False
             if op in ("lt", "lte", "gt", "gte"):
                 if x is None: return False
                 num = (int, float)
@@ -90,6 +113,16 @@ class FakeQuery:
                     x, v2 = str(x), str(v)              # ISO timestamps / text compare lexically, as in Postgres
                 if (op == "lt" and not x < v2) or (op == "lte" and not x <= v2) or (op == "gt" and not x > v2) or (op == "gte" and not x >= v2): return False
         return True
+
+    @staticmethod
+    def _or_part(row, part: str) -> bool:
+        col, op, rx = _or_compiled(part)
+        x = str(row.get(col) or "").lower()
+        if op == "ilike":
+            return rx.fullmatch(x) is not None
+        if op == "eq":
+            return x == rx
+        raise NotImplementedError(f"or_ {op}")
 
     async def execute(self) -> Result:
         rows = self.db.tables.setdefault(self.t, [])
@@ -103,6 +136,8 @@ class FakeQuery:
                 if self.t == "inbound_events":                       # column defaults from migrations/0003
                     for k, v in {"status": "pending", "attempts": 0, "locked_until": None, "last_error": None, "finished_at": None, "received_at": ts}.items():
                         r.setdefault(k, v)
+                for k, v in COLUMN_DEFAULTS.get(self.t, {}).items():  # columns later migrations added (a real select * returns them)
+                    r.setdefault(k, v)
                 r.setdefault("created_at", ts); r.setdefault("updated_at", ts)
                 self.db.check_unique(self.t, rows + [r], r)
                 rows.append(r); out.append(dict(r))
@@ -187,12 +222,20 @@ class FakeDB:
             r.update(status="processing", attempts=r["attempts"] + 1, locked_until=self._lease(p["p_lease_seconds"]))
         return [dict(r) for r in rows]
 
+    def _test_traffic(self, tid):
+        """The tenant's web test channel ids and the contacts who chatted on it (migrations/0012)."""
+        web = {c["id"] for c in self.tables.get("channels", []) if c.get("tenant_id") == tid and c.get("kind") == "web_demo"}
+        testers = {c["contact_id"] for c in self.tables.get("conversations", []) if c.get("tenant_id") == tid and c.get("channel_id") in web}
+        return web, testers
+
     def rpc_tenant_stats(self, p):
-        """Mirrors migrations/0004 (returns the jsonb object directly, as PostgREST does for a scalar jsonb function)."""
+        """Mirrors migrations/0012 (0004 with test chats left out). Returns the jsonb object directly, as PostgREST does for a scalar jsonb function."""
         tid = p["p_tenant_id"]
-        mine = lambda t: [r for r in self.tables.get(t, []) if r.get("tenant_id") == tid]
+        web, testers = self._test_traffic(tid)
+        real = lambda r: r.get("channel_id") not in web and r.get("contact_id") not in testers
+        mine = lambda t: [r for r in self.tables.get(t, []) if r.get("tenant_id") == tid and real(r)]
         by = lambda t: {k: sum(1 for r in mine(t) if r["status"] == k) for k in {r["status"] for r in mine(t)}}
-        msgs = mine("messages")
+        msgs = [m for m in self.tables.get("messages", []) if m.get("tenant_id") == tid and m.get("channel_id") not in web]
         paid = [r for r in mine("orders") if r["status"] in ("PAID", "PREPARING", "READY", "COMPLETED")]
         return {"conversations": by("conversations"), "orders": by("orders"), "bookings": by("bookings"),
                 "inbound_24h": sum(1 for m in msgs if m["direction"] == "inbound" and m["created_at"] >= p["p_since24"]),
@@ -202,7 +245,10 @@ class FakeDB:
 
     def rpc_platform_conversation_counts(self, p):
         out = {}
+        web = {c["id"] for c in self.tables.get("channels", []) if c.get("kind") == "web_demo"}
         for r in self.tables.get("conversations", []):
+            if r.get("channel_id") in web:
+                continue                                           # test chats are not counted (migrations/0012)
             d = out.setdefault(r["tenant_id"], {"tenant_id": r["tenant_id"], "total": 0, "handoff": 0})
             d["total"] += 1
             d["handoff"] += r["status"] == "handoff"

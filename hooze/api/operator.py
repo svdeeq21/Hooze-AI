@@ -20,9 +20,9 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Re
 from pydantic import BaseModel, Field
 
 from hooze.config_engine.activation import reindex_knowledge
-from hooze.api.deps import get_container, require_platform, require_tenant, require_tenant_admin
+from hooze.api.deps import forget_api_keys, get_container, require_platform, require_tenant, require_tenant_admin
 from hooze.channels.evolution import create_instance as create_evolution_instance, delete_instance as delete_evolution_instance
-from hooze.kernel.db import first
+from hooze.kernel.db import fetch_all, first
 from hooze.media.cleanup import purge_tenant, sweep_tenant
 from hooze.media.processing import MediaError, process as process_media
 from hooze.media.storage import MediaStorageError
@@ -133,7 +133,8 @@ async def tenant_detail(tenant_id: str, request: Request):
     t = await _tenant_or_404(c, tenant_id)
     chans = (await c.pdb.table("channels").select("*").eq("tenant_id", tenant_id).eq("status", "active").order("created_at").execute()).data or []
     states = await asyncio.gather(*[_channel_state(c, ch) for ch in chans])
-    keys = (await c.pdb.table("api_keys").select("id, label, role, revoked_at, created_at").eq("tenant_id", tenant_id).order("created_at").execute()).data or []
+    keys = [{k: r.get(k) for k in ("id", "label", "role", "revoked_at", "created_at", "expires_at", "last_used_at")}      # never the hash
+            for r in (await c.pdb.table("api_keys").select("*").eq("tenant_id", tenant_id).order("created_at").execute()).data or []]
     db = c.pdb.for_tenant(tenant_id)
     integ = (await db.table("tenant_integrations").select("id, kind, status, config, created_at").execute()).data or []
     cfg = first(await db.table("tenant_configs").select("*").eq("status", "active").limit(1).execute())
@@ -156,6 +157,7 @@ async def patch_tenant(tenant_id: str, body: TenantPatch, request: Request):
     if not fields:
         raise HTTPException(422, "nothing to change")
     row = first(await c.pdb.table("tenants").update(fields).eq("id", tenant_id).execute())
+    forget_api_keys(c, tenant_id=tenant_id)
     if hasattr(c.pipeline, "forget_tenant"):
         c.pipeline.forget_tenant(tenant_id)              # a suspension must take effect on the very next message
     await c.events.info("TENANT_UPDATED", tenant_id=tenant_id, **fields)
@@ -245,6 +247,7 @@ async def delete_tenant(tenant_id: str, request: Request, confirm: str = ""):
 class KeyIn(BaseModel):
     label: str = Field("operator", max_length=80)
     role: str = Field("staff", pattern="^(admin|staff|viewer)$")
+    expires_in_days: Optional[int] = Field(None, ge=1, le=3650)        # None = no expiry (HZ-021)
 
 
 @router.post("/v1/platform/tenants/{tenant_id}/api-keys", dependencies=[Depends(require_platform)])
@@ -252,8 +255,16 @@ async def create_key(tenant_id: str, body: KeyIn, request: Request):
     c = get_container(request)
     await _tenant_or_404(c, tenant_id)
     key = new_secret()
-    row = first(await c.pdb.table("api_keys").insert({"tenant_id": tenant_id, "key_hash": sha256_hex(key), "label": body.label, "role": body.role}).execute())
-    return {"id": row["id"], "label": body.label, "role": body.role, "api_key": key, "note": "Shown once."}
+    row = {"tenant_id": tenant_id, "key_hash": sha256_hex(key), "label": body.label, "role": body.role}
+    if body.expires_in_days:
+        row["expires_at"] = (c.clock() + timedelta(days=body.expires_in_days)).isoformat()
+    try:
+        row = first(await c.pdb.table("api_keys").insert(row).execute())
+    except Exception as e:
+        if "expires_at" in str(e):
+            raise HTTPException(503, "Keys with an expiry date need database migration 0012. Create a key without an expiry, or apply the migration.")
+        raise
+    return {"id": row["id"], "label": body.label, "role": body.role, "expires_at": row.get("expires_at"), "api_key": key, "note": "Shown once."}
 
 
 @router.delete("/v1/platform/tenants/{tenant_id}/api-keys/{key_id}", dependencies=[Depends(require_platform)])
@@ -262,6 +273,7 @@ async def revoke_key(tenant_id: str, key_id: str, request: Request):
     rows = (await c.pdb.table("api_keys").update({"revoked_at": c.clock().isoformat()}).eq("id", key_id).eq("tenant_id", tenant_id).execute()).data
     if not rows:
         raise HTTPException(404, "key not found")
+    forget_api_keys(c, key_id=key_id)                       # stops working on the very next request
     return {"revoked": True}
 
 
@@ -502,6 +514,31 @@ async def stats(tenant_id: str, request: Request):
     }
 
 
+INTENT_SAMPLE_MAX = 20_000
+
+
+@router.get("/v1/tenants/{tenant_id}/intents", dependencies=[Depends(require_tenant)])
+async def intent_mix(tenant_id: str, request: Request, days: int = 7):
+    """How the assistant labelled customers' messages (audit HZ-019). If almost everything is "question", the labels have collapsed and
+    the stage changes that depend on them (a booking, a "no thanks") will not fire: look at the prompt or the model."""
+    c = get_container(request)
+    days = min(max(days, 1), 90)
+    since = (c.clock() - timedelta(days=days)).isoformat()
+    rows = await fetch_all(lambda: c.pdb.table("events").select("metadata").eq("tenant_id", tenant_id).eq("event", "TURN_COMPLETED")
+                           .gte("created_at", since).order("id"), max_rows=INTENT_SAMPLE_MAX)
+    counts: dict[str, int] = {}
+    for r in rows:
+        label = str((r.get("metadata") or {}).get("intent") or "none")
+        counts[label] = counts.get(label, 0) + 1
+    total = sum(counts.values())
+    top = max(counts.values()) if counts else 0
+    return {"days": days, "turns": total, "intents": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
+            "share": {k: round(v / total, 3) for k, v in counts.items()} if total else {},
+            "collapsed": total >= 20 and top / total >= 0.85,                 # one label for 85%+ of 20+ turns
+            "sampled": len(rows) >= INTENT_SAMPLE_MAX,
+            "note": "Counted from the activity log, which keeps routine entries for a limited time."}
+
+
 @router.get("/v1/tenants/{tenant_id}/conversations/{conversation_id}/messages", dependencies=[Depends(require_tenant)])
 async def conversation_messages(tenant_id: str, conversation_id: str, request: Request, limit: int = 100):
     db = get_container(request).pdb.for_tenant(tenant_id)
@@ -642,9 +679,10 @@ async def set_order_status(tenant_id: str, order_id: str, body: OrderStatusIn, r
 @router.get("/v1/tenants/{tenant_id}/products", dependencies=[Depends(require_tenant)])
 async def list_products(tenant_id: str, request: Request):
     db = get_container(request).pdb.for_tenant(tenant_id)
-    products = (await db.table("products").select("*").order("sort_order").execute()).data or []
-    groups = (await db.table("modifier_groups").select("*").order("sort_order").execute()).data or []
-    mods = (await db.table("modifiers").select("*").order("sort_order").execute()).data or []
+    by_order = lambda rows: sorted(rows, key=lambda r: (r.get("sort_order") is None, r.get("sort_order") or 0))   # stable: ties keep id order
+    products = by_order(await fetch_all(lambda: db.table("products").select("*").order("id")))      # paged: a menu past 1,000 items is shown whole
+    groups = by_order(await fetch_all(lambda: db.table("modifier_groups").select("*").order("id")))
+    mods = by_order(await fetch_all(lambda: db.table("modifiers").select("*").order("id")))
     return {"products": [{**p, "groups": [{**g, "modifiers": [m for m in mods if m["group_id"] == g["id"]]} for g in groups if g["product_id"] == p["id"]]} for p in products]}
 
 

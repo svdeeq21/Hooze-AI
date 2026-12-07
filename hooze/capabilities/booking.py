@@ -24,6 +24,11 @@ from hooze.runtime.actions import Tool
 from hooze.runtime.models import BusinessRuleError, ToolResult
 
 
+# what a model writes as the subject when it means "the one we're talking about": the record's own title says it better
+GENERIC_SUBJECT = re.compile(r"^(?:an?|the|this|that|my)?\s*(?:viewing|inspection|visit|appointment|booking|tour|meeting|property|house|home|flat|"
+                             r"apartment|shop|office|land|plot|place|unit|one|it)s?$", re.I)
+
+
 class _Request(BaseModel):
     subject: str = ""
     preferred_time: str
@@ -108,7 +113,9 @@ class BookingCapability(Capability):
             listing = refs.get((args.listing_ref or "").strip().upper()) if args.listing_ref else turn.scratch.get("listing_focus")
             if listing and listing.get("status", "available") != "available":
                 raise BusinessRuleError(f"Sorry — *{listing['title']}* is no longer available ({listing.get('status')}). Would you like to see similar options?")
-            subject = (args.subject or "").strip() or (listing or {}).get("title") or ""
+            subject = (args.subject or "").strip()
+            if listing and (not subject or GENERIC_SUBJECT.match(subject) or subject.lower() in {label.lower(), f"{label.lower()} request"}):
+                subject = listing.get("title") or subject        # "Done — I've sent your inspection request for *viewing*" (live-model run, Dec 2026)
             if not subject:
                 raise BusinessRuleError(f"Sure — which one would you like the {label} for?")
             suggested = suggest_datetime(args.preferred_time, turn.config.timezone, turn.now)

@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from hooze.capabilities.listings import Inv, evaluate, parse_message, empty_req
+from hooze.capabilities.listings import Inv, describe_req, evaluate, parse_message, empty_req
 from hooze.config_engine.presets import REAL_ESTATE_INVENTORY
 from hooze.runtime.models import Action, Interpretation
 from tests.conftest import CUSTOMER, make_world
@@ -114,6 +114,17 @@ async def test_contextual_references_second_one_price_parking_instalments_inspec
     assert "inspection request" in w.last_reply() and "request request" not in w.last_reply()
 
 
+async def test_a_booking_the_model_calls_a_viewing_is_named_after_the_property(lagos):
+    w = lagos
+    w.llm.say("I have the 3-Bed Flat, Admiralty Road.")
+    await w.send("I want to rent a 3 bedroom flat in Lekki Phase 1, budget 5m")
+    ref = re.search(r"\[(L\d+)\] 3-Bed Flat, Admiralty Road", system(w)).group(1)
+    w.llm.say("", ("request_booking", {"subject": "viewing", "preferred_time": "Saturday 11am", "listing_ref": ref}))
+    await w.send("Can I come and see it on Saturday by 11am?")
+    b = w.db.rows("bookings")[-1]
+    assert b["subject"] == "3-Bed Flat, Admiralty Road" and "*3-Bed Flat, Admiralty Road*" in w.last_reply() and "*viewing*" not in w.last_reply()
+
+
 async def test_bigger_and_somewhere_else_and_forget_the_first(lagos):
     w = lagos
     w.llm.say("Options: 3-Bed Flat, Admiralty Road and 3-Bed Terrace, Abraham Adesanya.")
@@ -191,3 +202,125 @@ def test_parser_reads_requirements_and_ignores_questions_about_a_record():
     assert p.ordinal is None
     p = parse_message("let me know", inv, vocab, req)
     assert req["category"] == "sale"                      # "let" is not "to let"
+
+
+def _inv() -> Inv:
+    return Inv.from_config(REAL_ESTATE_INVENTORY.model_dump(exclude={"source"}), "NGN")
+
+
+def _rows() -> dict:
+    from tests.portal_world import LISTINGS
+    rows = {l["ref"]: {**l, "id": l["ref"], "category": None} for l in LISTINGS}
+    rows["PL"] = {"id": "PL", "ref": "PL", "title": "4-Bed Duplex, Ajah", "item_type": "duplex", "location": "Ajah", "city": "Lagos", "status": "available",
+                  "attributes": {"bedrooms": 4}, "features": []}
+    return rows
+
+
+def test_a_semi_detached_duplex_must_be_both_not_either_word():
+    inv, L, vocab = _inv(), _rows(), {"lekki", "ajah", "sangotedo"}
+    req = empty_req()
+    parse_message("I want a semi-detached duplex", inv, vocab, req)
+    assert req["type_groups"] == [["semi-detached", "duplex"]] and "semi-detached duplex" in describe_req(req, inv)
+    assert evaluate(L["AJ-311"], req, inv).level == "exact"                  # "4-Bed Semi-Detached Duplex" (type field: semi-detached)
+    plain = evaluate(L["PL"], req, inv)                                        # a duplex that never says semi-detached
+    assert plain.level == "close" and plain.diffs == ["listed as a duplex; it doesn't say semi-detached"]
+    detached = evaluate(L["LK-901"], req, inv)                                 # "4-Bed Detached Duplex"
+    assert detached.level == "close" and detached.diffs == ["it's a detached duplex, not a semi-detached duplex"]
+    assert evaluate(L["AJ-310"], req, inv).diffs == ["it's a terrace, not a semi-detached duplex"]
+    # "a duplex" is met by every duplex, whatever kind; "detached duplex" is not met by a semi-detached one
+    req = empty_req(); parse_message("I want a duplex", inv, vocab, req)
+    assert {k for k in ("AJ-311", "LK-901", "PL") if evaluate(L[k], req, inv).level == "exact"} == {"AJ-311", "LK-901", "PL"}
+    req = empty_req(); parse_message("I want a detached duplex", inv, vocab, req)
+    assert evaluate(L["LK-901"], req, inv).level == "exact" and evaluate(L["AJ-311"], req, inv).diffs == ["it's a semi-detached duplex, not a detached duplex"]
+    # words apart are alternatives
+    req = empty_req(); parse_message("a flat or a duplex please", inv, vocab, req)
+    assert req["type_groups"] == [["flat"], ["duplex"]] and evaluate(L["LK-301"], req, inv).level == "exact" and evaluate(L["PL"], req, inv).level == "exact"
+    # a requirement saved before groups existed still works (each type on its own)
+    assert evaluate(L["PL"], {**empty_req(), "item_types": ["semi-detached", "duplex"]}, inv).level == "exact"
+
+
+def test_no_duplex_hides_every_duplex_until_they_ask_for_one_again():
+    inv, L, vocab = _inv(), _rows(), {"lekki", "ajah"}
+    req = empty_req()
+    parse_message("no duplex please", inv, vocab, req)
+    assert evaluate(L["AJ-311"], req, inv).level == "none" and evaluate(L["PL"], req, inv).level == "none"     # the title says duplex
+    assert evaluate(L["LK-301"], req, inv).level == "exact"
+    parse_message("actually I want a semi-detached duplex", inv, vocab, req)
+    assert req["excluded_types"] == [] and evaluate(L["AJ-311"], req, inv).level == "exact"
+    # "no semi-detached" still holds when they then ask for "a duplex"
+    req = empty_req()
+    parse_message("no semi-detached", inv, vocab, req)
+    parse_message("I want a duplex", inv, vocab, req)
+    assert evaluate(L["AJ-311"], req, inv).level == "none" and evaluate(L["PL"], req, inv).level == "exact"
+    # one message, one type turned down and another asked for
+    req = empty_req()
+    parse_message("Not interested in a flat, I want a duplex", inv, vocab, req)
+    assert req["item_types"] == ["duplex"] and req["excluded_types"] == ["flat"]
+    req = empty_req()
+    parse_message("no, I want a duplex", inv, vocab, req)                     # "no," answers a question; it doesn't turn the duplex down
+    assert req["item_types"] == ["duplex"] and req["excluded_types"] == []
+
+
+def test_the_sangotedo_one_names_a_shown_option_it_is_not_a_new_area():
+    inv, L = _inv(), _rows()
+    vocab = {"lekki", "ajah", "sangotedo", "ikate", "yaba", "abraham adesanya", "lekki phase 1"}
+    shown = [L["LK-301"], L["AJ-310"], L["AJ-311"]]
+    base = {**empty_req(), "locations": ["lekki", "ajah"], "attrs": {"bedrooms": {"value": 3.0}}}
+    def parse(msg):
+        req = {**base, "locations": list(base["locations"]), "attrs": dict(base["attrs"])}
+        return parse_message(msg, inv, vocab, req, shown=shown), req
+    for msg in ("Show me the Sangotedo one", "the one in Sangotedo please", "I like the semi-detached duplex", "the one with the bq"):
+        p, req = parse(msg)
+        assert p.pick == "AJ-311" and req["locations"] == ["lekki", "ajah"] and req["item_types"] == [] and not p.changed, msg
+    p, req = parse("is the Abraham Adesanya one still available?")
+    assert p.pick == "AJ-310" and p.about_focus and req["locations"] == ["lekki", "ajah"]
+    p, _ = parse("forget the Admiralty Road one")
+    assert p.pick == "LK-301" and p.reject
+    p, req = parse("tell me about the Ajah one")                               # two shown options are in Ajah: ask, don't guess
+    assert p.pick is None and set(p.ambiguous) == {"AJ-310", "AJ-311"} and req["locations"] == ["lekki", "ajah"]
+    # not a shown option -> a real change of what they want
+    p, req = parse("what about the Yaba one?")
+    assert p.pick is None and not p.ambiguous
+    p, req = parse("show me the flats in Ikate")
+    assert p.pick is None and req["locations"] == ["ikate"] and req["item_types"] == ["flat"]
+    p, _ = parse("the second one")
+    assert p.ordinal == 2 and p.pick is None
+    # named by area it is a question about that record; named only by its type, a new requirement in the same question still counts
+    p, req = parse("Is the Ikate flat 4 bedrooms?")
+    assert p.pick is None and not p.ambiguous                                  # no Ikate flat was shown: not one of the options...
+    p, req = parse("is the Admiralty Road flat 4 bedrooms?")
+    assert p.pick == "LK-301" and req["attrs"]["bedrooms"]["value"] == 3.0      # ...this one was: a question about it, nothing changes
+    p, req = parse("Do you have the 4 bed version of the flat?")
+    assert p.pick == "LK-301" and req["attrs"]["bedrooms"]["value"] == 4.0
+
+
+def test_an_area_named_in_the_title_counts_unless_the_title_says_near_it():
+    inv, L = _inv(), _rows()
+    req = {**empty_req(), "locations": ["sangotedo"]}
+    assert evaluate(L["AJ-311"], req, inv).level == "exact"                  # area field "Ajah", title "..., Sangotedo"
+    near = {**L["PL"], "title": "4-Bed Duplex near Sangotedo", "location": "Badore"}
+    assert evaluate(near, req, inv).level == "none"
+
+
+async def test_show_me_the_sangotedo_one_in_a_real_conversation(lagos):
+    w = lagos
+    w.llm.say("I have 3-Bed Flat, Admiralty Road in Lekki and 4-Bed Semi-Detached Duplex, Sangotedo in Ajah.")
+    await w.send("I want to rent a 3 bedroom in Lekki or Ajah, budget 5m")
+    def share_it(sys_text, prompt):
+        s = search_block(sys_text)
+        assert "BEING DISCUSSED NOW: [" in s and "4-Bed Semi-Detached Duplex, Sangotedo" in s.split("BEING DISCUSSED NOW")[1]
+        assert "in Lekki or Ajah" in s.split("CUSTOMER WANTS:")[1].split("\n")[0] and "area=" not in s
+        return Interpretation(reply="Here it is!", actions=[Action(function="share_listing", args={"ref": ref_of(s, "4-Bed Semi-Detached Duplex, Sangotedo")})])
+    w.llm.script.append(share_it)
+    await w.send("Show me the Sangotedo one")
+    assert any(t.startswith("*4-Bed Semi-Detached Duplex, Sangotedo*") for t in w.replies())
+    req = w.db.rows("contacts", phone=CUSTOMER)[0]["attributes"]["listing_req"]
+    assert req["locations"] == ["lekki", "ajah"]
+    # two options in Ajah on the table: "the Ajah one" is asked about, never guessed
+    w.llm.say("In Ajah I have 3-Bed Terrace, Abraham Adesanya and 4-Bed Semi-Detached Duplex, Sangotedo.")
+    await w.send("What else do you have in Ajah?")
+    w.llm.say("Which one do you mean?")
+    await w.send("Tell me more about the Ajah one")
+    s = search_block(system(w))
+    line = next(l for l in s.splitlines() if l.startswith("WHICH ONE?"))
+    assert "3-Bed Terrace, Abraham Adesanya" in line and "4-Bed Semi-Detached Duplex, Sangotedo" in line and "BEING DISCUSSED NOW" not in s

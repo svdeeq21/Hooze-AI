@@ -14,10 +14,12 @@ A forgotten filter therefore becomes impossible to write, not merely unlikely.
 The database backs this up with composite FKs + deny-all RLS (see migrations).
 """
 from __future__ import annotations
+import asyncio
 from typing import Any, Optional
 
 # Tables that are NOT scoped by tenant_id. Everything else is.
-GLOBAL_TABLES = frozenset({"tenants", "channels", "api_keys", "demo_links"})   # demo_links: looked up by token before the tenant is known
+GLOBAL_TABLES = frozenset({"tenants", "channels", "api_keys", "demo_links",   # demo_links: looked up by token before the tenant is known
+                           "listing_feed_keys"})                                 # website feed keys: looked up by hash before the tenant is known
 
 
 class TenantScopeError(RuntimeError):
@@ -113,14 +115,36 @@ async def fetch_all(make_query, page: int = 1000, max_rows: int = 200_000) -> li
 
 
 _client: Any = None
+_client_lock: Optional[asyncio.Lock] = None
 
 
 async def get_client() -> Any:
-    """Lazily-built cached *async* supabase client (the audit's C2 fix, kept)."""
-    global _client
-    if _client is None:
-        from supabase import create_async_client  # lazy: tests never need the package
-        from hooze.settings import get_settings
-        s = get_settings()
-        _client = await create_async_client(s.supabase_url, s.supabase_service_role_key)
+    """The one shared *async* supabase client, built once even if several callers ask at the same moment (audit HZ-032: there was no
+    lock, so two could each build one and one was leaked). It speaks HTTP to PostgREST; `close_client()` releases its connections."""
+    global _client, _client_lock
+    if _client is not None:
+        return _client
+    if _client_lock is None:
+        _client_lock = asyncio.Lock()
+    async with _client_lock:
+        if _client is None:
+            from supabase import create_async_client  # lazy: tests never need the package
+            from hooze.settings import get_settings
+            s = get_settings()
+            _client = await create_async_client(s.supabase_url, s.supabase_service_role_key)
     return _client
+
+
+async def close_client() -> None:
+    """On shutdown: close the shared client's HTTP connections (database and storage) instead of leaving them to the garbage collector."""
+    global _client
+    c, _client = _client, None
+    if c is None:
+        return
+    for part in ("_postgrest", "_storage"):
+        close = getattr(getattr(c, part, None), "aclose", None)
+        if close:
+            try:
+                await close()
+            except Exception:
+                pass

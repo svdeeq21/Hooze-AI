@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, api, type PortalAccount, type TenantDetail } from "../lib/api";
 import { ago, errMsg } from "../lib/util";
 import { Badge, Button, Card, CopyField, Empty, ErrorBox, Field, Input, Loading, Select, useToast } from "../components/ui";
+import { WebsiteFeedPanel } from "../components/WebsiteFeedPanel";
 
 /** Hooze staff: give a client's team access to their agency portal (/portal) and move their inventory to live listings. */
 export default function PortalTab({ id, detail }: { id: string; detail: TenantDetail }) {
@@ -75,6 +76,12 @@ export default function PortalTab({ id, detail }: { id: string; detail: TenantDe
               <Button variant="primary" busy={enable.isPending} onClick={() => { if (window.confirm("Switch this client to live listings? A new configuration version is activated.")) enable.mutate(); }}>Switch on live listings</Button>
             </div>
           )}
+        </Card>
+      )}
+
+      {listingsOn && (
+        <Card title="Listings from the client's website">
+          <WebsiteFeedPanel feedApi={api.websiteFeed(id)} queryKey={["website-feed", id]} who="the client's" />
         </Card>
       )}
     </div>

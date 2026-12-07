@@ -2,12 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Overview } from "../lib/api";
 import { ago, errMsg } from "../lib/util";
 import { Badge, Button, Card, Empty, useToast } from "../components/ui";
+import { live } from "../lib/poll";
 
 export default function QueueAndAlerts({ overview }: { overview: Overview }) {
   const toast = useToast();
   const qc = useQueryClient();
   const q = overview.inbound;
-  const failed = useQuery({ queryKey: ["inbound", "failed"], queryFn: () => api.inbound("failed"), enabled: q.failed > 0, refetchInterval: 15000 });
+  const failed = useQuery({ queryKey: ["inbound", "failed"], queryFn: () => api.inbound("failed"), enabled: q.failed > 0, ...live(15000) });
   const retry = useMutation({
     mutationFn: (id: string) => api.retryInbound(id),
     onSuccess: () => { toast("ok", "Back in the queue. It will be processed now."); qc.invalidateQueries(); },

@@ -13,13 +13,16 @@ What becomes possible that was not before:
     intent engine), with keyword conditions as a cheap deterministic override.
 Semantics: transitions are evaluated in order; FIRST match wins, even if it maps
 a state to itself (that is how you "hold" a state, e.g. while handling an objection).
-Terminal states are sticky.
+Terminal states are sticky: "*" never includes them. A transition that NAMES a terminal state in `from` is the one way
+out — a customer who said no, or whose visit is booked, and comes back with something new (audit HZ-013).
 """
 from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field
+
+from hooze.runtime.guards import is_acknowledgement
 
 
 @dataclass
@@ -37,12 +40,17 @@ class Condition(BaseModel):
     slots_complete: Optional[bool] = None
     tool_ok: list[str] = Field(default_factory=list)          # any of these tools succeeded this turn
     min_user_messages: Optional[int] = None
+    substantive: Optional[bool] = None                        # True: the message says more than "ok, thanks, bye"
     always: bool = False
 
     def matches(self, f: TurnFacts) -> bool:
         specified = False
         if self.always:
             specified = True
+        if self.substantive is not None:
+            specified = True
+            if (not is_acknowledgement(f.text)) != self.substantive:
+                return False
         if self.intent_in:
             specified = True
             if f.intent not in self.intent_in:
@@ -119,10 +127,13 @@ class PlaybookSpec(BaseModel):
             problems.append(f"state '{n}' is unreachable from '{self.initial}'")
         return problems
 
+    def has_state(self, name: Optional[str]) -> bool:
+        return any(s.name == name for s in self.states)
+
     def next_state(self, current: str, facts: TurnFacts) -> str:
-        if self.is_terminal(current):
-            return current
+        terminal = self.is_terminal(current)
         for t in self.transitions:
-            if ("*" in t.from_ or current in t.from_) and t.when.matches(facts):
+            applies = current in t.from_ or ("*" in t.from_ and not terminal)
+            if applies and t.when.matches(facts):
                 return t.to
         return current

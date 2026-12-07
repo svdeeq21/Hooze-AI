@@ -25,6 +25,7 @@ from hooze.channels.base import InboundMessage, PermanentSendError
 from hooze.kernel.db import first
 from hooze.kernel.locks import distributed_lock
 from hooze.llm.gateway import LLMUnavailable
+from hooze.packs import get_pack
 from hooze.runtime import guards
 from hooze.runtime.actions import ToolRegistry, execute
 from hooze.runtime.config import RuntimeConfig
@@ -73,9 +74,21 @@ class ConfigLoader:
         if hit and time.monotonic() - hit[0] < self.ttl:
             return hit[1]
         rows = (await self.pdb.table("tenant_configs").select("*").eq("tenant_id", tenant_id).eq("status", "active").order("version", desc=True).limit(1).execute()).data or []
-        cfg = RuntimeConfig(**rows[0]["compiled"]) if rows else None
+        cfg = with_current_playbook(RuntimeConfig(**rows[0]["compiled"]), rows[0].get("config")) if rows else None
         self._cache[tenant_id] = (time.monotonic(), cfg)
         return cfg
+
+
+def with_current_playbook(cfg: RuntimeConfig, business_config: Optional[dict]) -> RuntimeConfig:
+    """The conversation playbook and intent list are PRODUCT LOGIC, not client data: no client edits them, the compiler copies them from the
+    pack. Copied once at activation, a fix to them (e.g. letting returning customers back in, HZ-013) would reach a client only after someone
+    re-activated its configuration. So the running copy always comes from the code's pack; the stored one stays as the activation record."""
+    goal = ((business_config or {}).get("sales_process") or {}).get("goal")
+    try:
+        pack = get_pack(goal) if goal else None
+    except KeyError:
+        pack = None
+    return cfg.model_copy(update={"playbook": pack.playbook, "intents": pack.intents}) if pack and cfg.playbook is not None else cfg
 
 
 TENANT_TTL = 10.0          # seconds a tenant row is cached by the pipeline
@@ -182,6 +195,13 @@ class Pipeline:
         contact, is_new = await store.get_or_create_contact(phone, guards.clean_name(inbound.push_name))
         initial = cfg.playbook.initial if cfg.playbook else "active"
         conv = await store.get_or_create_conversation(contact["id"], channel["id"], initial)
+        if cfg.playbook and conv.get("state") and not cfg.playbook.has_state(conv["state"]):
+            # A state this business's playbook doesn't have: the client was re-set-up as a different kind of business (a food shop's
+            # CHECKOUT left in a property chat). Start the chat afresh, and drop the old summary, which is about the other business (HZ-013/037).
+            await store.set_conversation(conv["id"], state=initial, summary="")
+            await self.events.warn("STATE_NORMALISED", tenant_id=tid, trace_id=trace, ref_type="conversation", ref_id=conv["id"], from_state=conv["state"], to_state=initial)
+            conv.update(state=initial, summary="")
+        await self._check_business(tid, trace, store, contact, conv, cfg)
 
         text = (inbound.text or "").strip()
         content_type = inbound.kind if inbound.kind != "text" else "text"
@@ -217,9 +237,13 @@ class Pipeline:
         for cap in caps.values():                       # reset follow-up timers etc. BEFORE any AI work
             await cap.on_inbound(turn)
 
-        if contact.get("ai_paused") or conv.get("status") == "handoff":
+        if (contact.get("ai_paused") or conv.get("status") == "handoff") and "handoff" in caps and await caps["handoff"].maybe_hand_back(turn):
+            pass                                        # the team went quiet long ago: the assistant answers this customer again (HZ-013)
+        elif contact.get("ai_paused") or conv.get("status") == "handoff":
             # A human owns this conversation; the message is stored. But a customer who keeps writing after "I'm bringing in the team" and
             # hears nothing thinks the business went silent (real demo). So: ONE short acknowledgement, only while no person has replied yet.
+            if "leads" in caps:
+                await caps["leads"].on_customer_waiting(turn)          # the team sees in the portal that this customer wrote again
             if conv.get("status") == "handoff" and text:
                 last = await store.last_outbound(conv["id"])
                 if last and last.get("sender_type") == "bot" and (last.get("meta") or {}).get("kind") != "handoff_ack":
@@ -246,9 +270,12 @@ class Pipeline:
 
         greeted = False
         if is_new and cfg.first_contact_message:
-            await out.text(cfg.first_contact_message, typing=False)
-            greeted = True
-            if guards.is_pure_greeting(text):
+            pure = guards.is_pure_greeting(text)
+            welcome = cfg.first_contact_message if pure else guards.welcome_for_a_request(cfg.first_contact_message)
+            if welcome:                                    # a first message that already asks for something isn't asked it again
+                await out.text(welcome, typing=False)
+                greeted = True
+            if pure:
                 # "Hello Good evening" -> the welcome IS the answer. Asking the AI as well produced a second greeting that repeated the
                 # welcome's question in other words (real demo transcript). Also saves a model call.
                 return TurnOutcome("greeted", reply=cfg.first_contact_message)
@@ -377,7 +404,37 @@ class Pipeline:
             turn.conversation["state"] = nxt
             await self.events.info("STATE_TRANSITION", tenant_id=turn.tenant_id, trace_id=turn.trace_id, ref_type="conversation",
                                    ref_id=turn.conversation["id"], from_state=current, to_state=nxt, intent=turn.intent)
+            if cfg.playbook.is_terminal(current):
+                turn.scratch["reopened_from"] = current             # a returning customer: the leads capability reopens or starts their lead
+                await self.events.info("CONVERSATION_REOPENED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, ref_type="conversation",
+                                       ref_id=turn.conversation["id"], from_state=current, to_state=nxt)
         turn.state = nxt
+
+    async def _check_business(self, tid, trace, store, contact: dict, conv: dict, cfg: RuntimeConfig) -> None:
+        """What we remember about a customer (summary, recorded details, items shown) belongs to the business they talked to. If the
+        client was re-set-up as a DIFFERENT business (a demo number reused, an agency that took over a shop's number), that memory is
+        about the other business and would leak into replies (audit HZ-037). A rename is not a different business."""
+        biz = (cfg.persona.business_name or "").strip()
+        attrs = dict(contact.get("attributes") or {})
+        seen = attrs.get("business")
+        if not biz or seen == biz:
+            return
+        changed = bool(seen) and not guards.same_business(seen, biz)
+        if changed:
+            attrs = {k: v for k, v in attrs.items() if k not in ("slots", "recent_items")}
+            if conv.get("summary"):
+                await store.set_conversation(conv["id"], summary="")
+                conv["summary"] = ""
+        attrs["business"] = biz
+        try:
+            await store.set_contact(contact["id"], attributes=attrs)
+            contact["attributes"] = attrs
+        except Exception as e:
+            await self.events.warn("CONTACT_UPDATE_FAILED", tenant_id=tid, trace_id=trace, error=str(e)[:120])
+            return
+        if changed:
+            await self.events.info("CUSTOMER_MEMORY_RESET", tenant_id=tid, trace_id=trace, ref_type="contact", ref_id=contact["id"],
+                                   previous_business=seen, business=biz)
 
     async def _maybe_summarise(self, turn: Turn, store) -> None:
         """Rolling summary (pd audit C3): everything older than the window is folded into a summary, never re-sent verbatim."""

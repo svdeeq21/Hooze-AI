@@ -33,7 +33,8 @@ export default function SettingsTab({ id, detail }: { id: string; detail: Tenant
   const suspended = detail.tenant.status === "suspended";
 
   const rename = useMutation({ mutationFn: () => api.patchTenant(id, { name: name.trim() }), onSuccess: () => { toast("ok", "Renamed."); refresh(); }, onError: bad });
-  const mk = useMutation({ mutationFn: () => api.createKey(id, label.trim() || "key", role), onSuccess: (r) => { setNewKey(r.api_key); setLabel(""); refresh(); }, onError: bad });
+  const [expiry, setExpiry] = useState("");
+  const mk = useMutation({ mutationFn: () => api.createKey(id, label.trim() || "key", role, expiry ? Number(expiry) : undefined), onSuccess: (r) => { setNewKey(r.api_key); setLabel(""); refresh(); }, onError: bad });
   const rv = useMutation({ mutationFn: (kid: string) => api.revokeKey(id, kid), onSuccess: () => { toast("ok", "Key revoked."); refresh(); }, onError: bad });
   const nudge = useMutation({ mutationFn: () => api.resetNudges(id), onSuccess: (r) => toast("ok", `Follow-up progress reset for ${r.reset} conversation(s).`), onError: bad });
 
@@ -72,11 +73,12 @@ export default function SettingsTab({ id, detail }: { id: string; detail: Tenant
       <Card title="Client API keys" action={<span className="text-xs text-muted">for this client's own dashboard (later)</span>}>
         {detail.api_keys.length === 0 ? <Empty>No keys.</Empty> : (
           <ul className="mb-4 divide-y divide-line">{detail.api_keys.map((k) => (
-            <li key={k.id} className="flex items-center justify-between py-2 text-sm"><div>{k.label} <Badge tone="mute">{k.role ?? "staff"}</Badge> <span className="text-xs text-muted">· {ago(k.created_at)}</span></div>
-              {k.revoked_at ? <Badge tone="bad">revoked</Badge> : <Button size="sm" variant="danger" onClick={() => confirm(`Revoke "${k.label}"? Anything using it stops working.`) && rv.mutate(k.id)}>Revoke</Button>}</li>))}</ul>)}
+            <li key={k.id} className="flex items-center justify-between gap-3 py-2 text-sm"><div>{k.label} <Badge tone="mute">{k.role ?? "staff"}</Badge> <span className="text-xs text-muted">· created {ago(k.created_at)}{k.last_used_at ? ` · last used ${ago(k.last_used_at)}` : " · never used"}{k.expires_at ? ` · ${new Date(k.expires_at) < new Date() ? "expired" : "expires"} ${new Date(k.expires_at).toLocaleDateString()}` : ""}</span></div>
+              {k.revoked_at ? <Badge tone="bad">revoked</Badge> : k.expires_at && new Date(k.expires_at) < new Date() ? <Badge tone="warn">expired</Badge> : <Button size="sm" variant="danger" onClick={() => confirm(`Revoke "${k.label}"? Anything using it stops working.`) && rv.mutate(k.id)}>Revoke</Button>}</li>))}</ul>)}
         <form className="flex items-end gap-3" onSubmit={(e) => { e.preventDefault(); mk.mutate(); }}>
           <Field label="New key label" className="flex-1"><Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. owner dashboard" /></Field>
           <Field label="Access"><Select aria-label="Key access" value={role} onChange={(e) => setRole(e.target.value as KeyRole)}><option value="staff">Staff</option><option value="viewer">Viewer (read-only)</option><option value="admin">Admin</option></Select></Field>
+          <Field label="Expires"><Select aria-label="Key expiry" value={expiry} onChange={(e) => setExpiry(e.target.value)}><option value="">Never</option><option value="30">In 30 days</option><option value="90">In 90 days</option><option value="365">In a year</option></Select></Field>
           <Button type="submit" busy={mk.isPending}>Create key</Button></form>
         <p className="mt-2 text-xs text-muted">{ROLE_HELP[role]} Existing keys are Staff.</p>
       </Card>

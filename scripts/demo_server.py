@@ -106,21 +106,41 @@ async def build() -> Container:
     alerts = AlertManager([ConsoleSink()], clock, inline=True)
     alerts.bus = re_w.events
     return Container(settings=settings, pdb=re_w.pdb, llm=re_w.llm, events=re_w.events, adapters=adapters, configs=re_w.configs, pipeline=re_w.pipeline,
-                     vault=Vault(Vault.generate_key()), payments_for=payments_for, clock=clock, inbox=inbox, alerts=alerts, maintenance=Maintenance(inbox, re_w.pdb, adapters, re_w.events, settings, clock),
+                     vault=Vault(Vault.generate_key()), payments_for=payments_for, clock=clock, inbox=inbox, alerts=alerts, maintenance=Maintenance(inbox, re_w.pdb, adapters, re_w.events, settings, clock, configs=re_w.configs),
                      media=MemoryMediaStorage(base=f"http://127.0.0.1:{PORT}/demo-media"))      # demo only: served from memory by the route in make_app()
 
 
 async def make_app():
     """The demo app. Its in-memory storage hands out links, so this serves those bytes back; otherwise an uploaded photo's link is dead."""
-    from fastapi import HTTPException, Response
+    import hmac
+    from fastapi import Header, HTTPException, Response
     container = await build()
     app = create_app(container)
+
+    @app.post("/demo/reset")
+    async def demo_reset(x_api_key: str = Header("")):
+        """Put the demo back exactly as it started (fresh seeded data, fresh clock). The UI tests call this before each test file, so what one
+        file changes can never decide whether the next one passes (audit HZ-036). Demo server only: it does not exist in the real API."""
+        if not hmac.compare_digest(x_api_key.encode(), DEMO_KEY.encode()):
+            raise HTTPException(401, "operator key required")
+        fresh = await build()
+        for k, v in vars(fresh).items():             # every route reads the container per request, so swapping its parts resets them all
+            setattr(container, k, v)
+        return {"reset": True}
 
     @app.get("/demo-media/{path:path}")
     async def demo_media(path: str):
         stored = container.media.files.get(path)
         if stored is None:
             raise HTTPException(404, "not found")
+        data, content_type = stored
+        return Response(content=data, media_type=content_type, headers={"cache-control": "no-store"})
+
+    @app.get("/demo-media-private/{path:path}")
+    async def demo_media_private(path: str, exp: str = "", sig: str = ""):
+        stored = container.media.open_signed(path, exp, sig)          # a team-only document: only through a valid, unexpired signed link
+        if stored is None:
+            raise HTTPException(403, "This link has expired. Open the document again from the portal.")
         data, content_type = stored
         return Response(content=data, media_type=content_type, headers={"cache-control": "no-store"})
     return app

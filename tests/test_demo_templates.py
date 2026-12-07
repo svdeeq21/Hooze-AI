@@ -61,4 +61,5 @@ async def test_demo_tenant_script_can_go_live_and_hand_out_a_working_demo_link(r
         w.llm.say("Knotless braids are ₦35,000.")
         chat = (await http.post(f"/v1/demo/{out['demo_token']}/messages", json={"session": "prospect-0001", "text": "hi, how much are knotless braids?"})).json()
     assert info["business"] == "Glam Corner" and info["live"]
-    assert [r["text"] for r in chat["replies"]] == ["Hey lovely! ✨ Welcome to Glam Corner. What are we doing for you — hair, nails or make-up?", "Knotless braids are ₦35,000."]
+    # the customer already said what they want, so the welcome's own question ("hair, nails or make-up?") is left off
+    assert [r["text"] for r in chat["replies"]] == ["Hey lovely! ✨ Welcome to Glam Corner.", "Knotless braids are ₦35,000."]

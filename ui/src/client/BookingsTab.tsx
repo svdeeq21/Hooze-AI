@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Booking } from "../lib/api";
 import { ago, cx, errMsg, when } from "../lib/util";
 import { Button, Card, Empty, ErrorBox, Field, Input, Loading, Modal, StatusBadge, Textarea, useToast } from "../components/ui";
+import { live } from "../lib/poll";
 
 /** "2026-10-20T14:00:00+01:00" -> "2026-10-20T14:00" as it reads on a wall clock in `tz` (what <input type=datetime-local> wants). */
 function toLocalInput(iso: string | null, tz: string): string {
@@ -18,7 +19,7 @@ export default function BookingsTab({ id, tz }: { id: string; tz: string }) {
   const [act, setAct] = useState<{ b: Booking; kind: "confirm" | "decline" } | null>(null);
   const [dt, setDt] = useState("");
   const [notes, setNotes] = useState("");
-  const q = useQuery({ queryKey: ["bookings", id], queryFn: () => api.bookings(id, "all"), refetchInterval: 10000 });
+  const q = useQuery({ queryKey: ["bookings", id], queryFn: () => api.bookings(id, "all"), ...live(10000) });
   const done = () => { setAct(null); qc.invalidateQueries({ queryKey: ["bookings", id] }); qc.invalidateQueries({ queryKey: ["stats", id] }); };
   const decide = useMutation({
     mutationFn: () => act!.kind === "confirm" ? api.confirmBooking(id, act!.b.id, dt, notes) : api.declineBooking(id, act!.b.id, notes),

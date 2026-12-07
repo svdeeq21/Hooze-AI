@@ -163,6 +163,22 @@ async def test_hz005_a_slow_primary_is_hedged_and_the_first_good_answer_wins():
     assert slow.cancelled                                                                     # the losing call is abandoned
 
 
+async def test_a_slow_primary_that_still_answers_first_is_not_reported_as_a_fallback():
+    # the live-model run (Dec 2026): Groq often takes 3-5 s, past the 2.5 s hedge, and still wins. That raised "LLM_FALLBACK_USED" every
+    # time, which feeds the "primary AI provider keeps failing" alert. Only a backup that actually answers (or a failure) counts.
+    from hooze.kernel.events import EventBus, MemorySink
+    from hooze.llm.gateway import LLMGateway
+    sink = MemorySink()
+    gw = LLMGateway([_Timed("groq", delay=0.3), _Timed("gemini", delay=2.0)], timeout=8, provider_cooldown=0, hedge_after=0.1, events=EventBus([sink]))
+    _, who = await gw.generate("t", system="s", prompt="p")
+    assert who == "groq" and "LLM_FALLBACK_USED" not in sink.names()
+    gw = LLMGateway([_Timed("groq", delay=2.0), _Timed("gemini", delay=0.05)], timeout=8, provider_cooldown=0, hedge_after=0.1, events=EventBus([sink]))
+    _, who = await gw.generate("t", system="s", prompt="p")
+    assert who == "gemini" and sink.names().count("LLM_FALLBACK_USED") == 1
+    import asyncio
+    await asyncio.sleep(0.01)                                                                 # let the losing call's cancellation land
+
+
 async def test_hz005_a_fast_primary_is_used_alone():
     from hooze.llm.gateway import LLMGateway
     a, b = _Timed("groq", delay=0.01), _Timed("gemini")

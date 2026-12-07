@@ -113,6 +113,9 @@ class Inventory(BaseModel):
     attributes: list[InventoryAttribute] = Field(default_factory=list)
     features: dict[str, list[str]] = Field(default_factory=dict)     # canonical -> words: {"pool": ["pool", "swimming pool"]}
     nearby: dict[str, list[str]] = Field(default_factory=dict)       # area -> areas customers often accept instead
+    # family -> item types: {"land": ["land"], "homes": ["flat", "duplex"], "commercial": ["shop"]}. A record of another FAMILY is never offered
+    # as a close alternative (a house is not "close" to a plot of land); other types in the same family can be. Empty = no families.
+    type_families: dict[str, list[str]] = Field(default_factory=dict)
     price_tolerance: float = 0.15                           # up to 15% over budget is offered as a CLOSE alternative, never as a match
 
 class BusinessConfig(BaseModel):

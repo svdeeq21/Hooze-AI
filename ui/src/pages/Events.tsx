@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { when } from "../lib/util";
 import { Card, Empty, ErrorBox, Input, Loading, PageHeader, Select, StatusBadge } from "../components/ui";
+import { live } from "../lib/poll";
 
 export default function Events() {
   const [tenant, setTenant] = useState("");
@@ -10,7 +11,7 @@ export default function Events() {
   const [event, setEvent] = useState("");
   const [open, setOpen] = useState<number | null>(null);
   const tenants = useQuery({ queryKey: ["tenants"], queryFn: api.tenants });
-  const q = useQuery({ queryKey: ["events", tenant, severity, event], queryFn: () => api.events({ tenant_id: tenant, severity, event: event.trim().toUpperCase(), limit: 150 }), refetchInterval: 10000 });
+  const q = useQuery({ queryKey: ["events", tenant, severity, event], queryFn: () => api.events({ tenant_id: tenant, severity, event: event.trim().toUpperCase(), limit: 150 }), ...live(10000) });
   const nameOf = (id: string | null) => tenants.data?.find((t) => t.id === id)?.name ?? (id ? id.slice(0, 8) : "platform");
   return (
     <>

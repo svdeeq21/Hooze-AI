@@ -15,6 +15,7 @@ Changes:
 """
 from __future__ import annotations
 import asyncio, json, re, time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
@@ -27,6 +28,24 @@ class LLMUnavailable(Exception):
     """Every provider failed. The pipeline turns this into a human handoff, never a silent drop."""
 
 
+class Completion(str):
+    """A model's answer plus what it cost (audit HZ-017): `usage` = model, input/output/cached/reasoning tokens, as the provider reported
+    them. It IS a `str`, so every caller (and every test fake that returns plain text) keeps working; a plain `str` just has no usage."""
+    usage: dict
+
+    def __new__(cls, text: str, usage: Optional[dict] = None):
+        obj = super().__new__(cls, text)
+        obj.usage = {k: v for k, v in (usage or {}).items() if v is not None}
+        return obj
+
+
+def _int(v) -> Optional[int]:
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 class LLMProvider(Protocol):
     name: str
     async def generate(self, *, system: str, prompt: str, json_mode: bool, max_tokens: int, temperature: float) -> str: ...
@@ -37,23 +56,43 @@ class GeminiProvider:
     name = "gemini"
 
     def __init__(self, api_key: str, model: str, embedding_model: str):
-        self.api_key, self.model, self.embedding_model, self._client = api_key, model, embedding_model, None
+        self.api_key, self.model, self.embedding_model, self._client, self._types = api_key, model, embedding_model, None, None
+        self._init_lock = asyncio.Lock()
 
-    def _c(self):
-        if self._client is None:
-            from google import genai
-            self._client = genai.Client(api_key=self.api_key)
-        return self._client
+    @staticmethod
+    def _load_sdk():
+        from google.genai import types
+        return types
+
+    def _make_client(self):
+        from google import genai
+        return genai.Client(api_key=self.api_key)
+
+    async def _ready(self):
+        """Importing google.genai and building its client is slow, synchronous work: 10.6 s + 2.6 s measured on a cold start (Dec 2026).
+        It used to run ON the event loop at the first Gemini call (the start-up check, or the first hedge), which froze every customer's
+        turn for that long; the other provider's 8 s timeout ran out meanwhile, so the customer was handed to staff. Done once, in a thread."""
+        if self._client is None or self._types is None:
+            async with self._init_lock:
+                if self._types is None:
+                    self._types = await asyncio.to_thread(self._load_sdk)
+                if self._client is None:
+                    self._client = await asyncio.to_thread(self._make_client)
+        return self._client, self._types
 
     async def generate(self, *, system, prompt, json_mode, max_tokens, temperature) -> str:
-        from google.genai import types
+        client, types = await self._ready()
         cfg = types.GenerateContentConfig(system_instruction=system, max_output_tokens=max_tokens, temperature=temperature,
                                           response_mime_type="application/json" if json_mode else None)
-        resp = await self._c().aio.models.generate_content(model=self.model, contents=prompt, config=cfg)
+        resp = await client.aio.models.generate_content(model=self.model, contents=prompt, config=cfg)
         text = (resp.text or "").strip()
         if not text:
             raise ValueError("gemini returned empty response")
-        return text
+        um = getattr(resp, "usage_metadata", None)
+        return Completion(text, {"model": self.model, "input_tokens": _int(getattr(um, "prompt_token_count", None)),
+                                 "output_tokens": _int(getattr(um, "candidates_token_count", None)),
+                                 "cached_tokens": _int(getattr(um, "cached_content_token_count", None)),
+                                 "reasoning_tokens": _int(getattr(um, "thoughts_token_count", None))})
 
     @staticmethod
     def _prompt_tasks(model: str) -> bool:
@@ -67,7 +106,7 @@ class GeminiProvider:
           * gemini-embedding-001: task_type RETRIEVAL_DOCUMENT / RETRIEVAL_QUERY
         The two models' vectors are NOT comparable, so changing EMBEDDING_MODEL means every stored document must be re-embedded
         (activation does this automatically because the model name is part of each document's hash)."""
-        from google.genai import types
+        client, types = await self._ready()
         if self._prompt_tasks(self.embedding_model):
             if kind == "document":
                 title, _, body = text.partition("\n")
@@ -78,7 +117,7 @@ class GeminiProvider:
         else:
             content = text
             cfg = types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT" if kind == "document" else "RETRIEVAL_QUERY", output_dimensionality=dims)
-        r = await self._c().aio.models.embed_content(model=self.embedding_model, contents=content, config=cfg)
+        r = await client.aio.models.embed_content(model=self.embedding_model, contents=content, config=cfg)
         return _unit(list(r.embeddings[0].values))
 
 
@@ -106,12 +145,17 @@ class OpenAICompatProvider:
             r = await c.post(f"{self.base_url}/chat/completions", json=body, headers={"Authorization": f"Bearer {self.api_key}"})
         if r.status_code != 200:
             raise RuntimeError(f"{self.name} {r.status_code}: {r.text[:200]}")
-        choice = r.json()["choices"][0]
+        data = r.json()
+        choice = data["choices"][0]
         text = (choice["message"]["content"] or "").strip()
         if not text:
             raise ValueError(f"{self.name} returned empty response (finish_reason={choice.get('finish_reason')}). A reasoning model can spend its whole "
                              f"token budget thinking before it answers: set GROQ_REASONING_EFFORT=low (or raise the token limit).")
-        return text
+        u = data.get("usage") or {}
+        return Completion(text, {"model": data.get("model") or self.model, "input_tokens": _int(u.get("prompt_tokens")),
+                                 "output_tokens": _int(u.get("completion_tokens")),
+                                 "cached_tokens": _int((u.get("prompt_tokens_details") or {}).get("cached_tokens")),
+                                 "reasoning_tokens": _int((u.get("completion_tokens_details") or {}).get("reasoning_tokens"))})
 
     async def embed(self, text: str, dims: int, kind: str = "query") -> list[float]:
         raise NotImplementedError(f"{self.name} does not provide embeddings")
@@ -153,7 +197,21 @@ UsageRecorder = Callable[[str, str, float, dict], Awaitable[None]]
 REPAIR_SUFFIX = "\n\nIMPORTANT: your previous answer was not valid JSON. Reply with ONLY the JSON object described above: no commentary, no code fences."
 
 
+# The rolling summary replaces older messages in every later prompt, so a wrong or stale line misleads every reply after it (audit HZ-037).
+SUMMARY_SYSTEM = ("You keep a short, factual record of a customer's chat with a business, for the business's assistant to read later. "
+                  "Write only what the messages say. Never guess, infer or add details.")
+SUMMARY_PROMPT = """Update the running summary in 3-6 short sentences.
+Keep: the customer's name; what they want (type, size, area, budget, dates, quantities); what they were offered or shown; decisions;
+bookings, orders and payments and their status; questions still open.
+When a newer message changes a fact (a new budget, another area, a cancelled booking), keep ONLY the newer one.
+Leave out greetings, thanks and small talk. If the messages say nothing worth keeping, return the existing summary unchanged.
+
+{transcript}
+
+Summary:"""
+
 INTERPRET_TOKENS = 900
+EMBED_CACHE_SIZE, EMBED_CACHE_SECONDS = 1000, 3600.0      # customers' searches repeat (redeliveries, "price?", the same follow-up): embed once an hour
 INTERPRET_RETRY_TOKENS = 1800     # the retry exists mostly for models that ran out of budget (a reasoning model "thinking" through it): same budget again fails the same way
 
 
@@ -174,6 +232,8 @@ class LLMGateway:
         self.hedge_after = hedge_after
         self.cooldown, self._now, self._cool = provider_cooldown, now, {}
         self._last_embed_error: dict[str, str] = {}
+        self._embed_cache: "OrderedDict[str, tuple[float, list[float]]]" = OrderedDict()
+        self.last_check: Optional[dict] = None              # the start-up model check (probe), for the health panel
 
     def embedding_recipe(self) -> str:
         """Identifies HOW stored vectors were made (provider + model + size). Part of each knowledge document's hash, so switching the
@@ -184,7 +244,48 @@ class LLMGateway:
         """For the operator health panel: which providers are configured and whether any is being skipped right now."""
         t = self._now()
         left = lambda p, k: max(0, round(self._cool.get((p.name, k), 0.0) - t))
-        return [{"name": p.name, "model": getattr(p, "model", None), "cooling_generate_s": left(p, "gen"), "cooling_embed_s": left(p, "embed")} for p in self.providers]
+        checks = {r["provider"]: r for r in ((self.last_check or {}).get("results") or [])}
+        return [{"name": p.name, "model": getattr(p, "model", None), "cooling_generate_s": left(p, "gen"), "cooling_embed_s": left(p, "embed"),
+                 "startup_check": checks.get(p.name)} for p in self.providers]
+
+    async def probe(self, *, timeout: float = 15.0, at: Optional[str] = None) -> dict:
+        """Start-up model check (audit HZ-038): every configured model answers one tiny request, so a retired or misspelled model id or a
+        rejected key shows up at boot as a readable message instead of as 404s on real customers' turns. Never raises."""
+        def why(e: Exception) -> str:
+            t = (str(e) or type(e).__name__)[:200]
+            low = t.lower()
+            if any(k in low for k in ("404", "not_found", "not found", "does not exist", "decommissioned", "deprecated", "no longer")):
+                return t + " — the model id may be retired or misspelled: check GEMINI_MODEL / GROQ_MODEL / EMBEDDING_MODEL (python -m scripts.llm_check --list-models)"
+            if any(k in low for k in ("401", "403", "unauthorized", "permission", "api key", "api_key")):
+                return t + " — the API key was rejected: check GEMINI_API_KEY / GROQ_API_KEY"
+            return t
+
+        async def one(p) -> dict:
+            r: dict = {"provider": p.name, "model": getattr(p, "model", None), "ok": True}
+            try:
+                await asyncio.wait_for(p.generate(system="Reply with the single word OK.", prompt="OK?", json_mode=False, max_tokens=256, temperature=0.0), timeout)
+            except ValueError as e:
+                if "empty response" not in str(e):                 # an empty answer means the model exists and answered: not a model fault
+                    r.update(ok=False, error=why(e))
+            except Exception as e:
+                r.update(ok=False, error=why(e))
+            if getattr(p, "embedding_model", None):
+                r["embedding_model"] = p.embedding_model
+                try:
+                    v = await asyncio.wait_for(p.embed("start-up check", self.dims, "query"), timeout)
+                    if len(v) != self.dims:
+                        raise ValueError(f"returned {len(v)} numbers, expected EMBEDDING_DIMS={self.dims}")
+                    r["embedding_ok"] = True
+                except NotImplementedError:
+                    r.pop("embedding_model", None)
+                except Exception as e:
+                    r.update(embedding_ok=False, embedding_error=why(e))
+            return r
+
+        results = list(await asyncio.gather(*[one(p) for p in self.providers]))
+        self.last_check = {"at": at, "results": results,
+                           "ok": bool(results) and all(r["ok"] and r.get("embedding_ok", True) for r in results)}
+        return self.last_check
 
     def _cooling(self, p, kind: str) -> bool:
         return self._cool.get((p.name, kind), 0.0) > self._now()
@@ -196,10 +297,12 @@ class LLMGateway:
     def _clear(self, p, kind: str) -> None:
         self._cool.pop((p.name, kind), None)
 
-    async def _meter(self, tenant_id: str, kind: str, provider: str, purpose: str, ms: float) -> None:
+    async def _meter(self, tenant_id: str, kind: str, provider: str, purpose: str, ms: float, usage: Optional[dict] = None) -> None:
+        """One usage row per call. Since audit HZ-017 it also carries the model and the tokens the provider reported, so a client's AI cost
+        can be worked out (it used to be only provider/purpose/latency)."""
         if self._usage:
             try:
-                await self._usage(tenant_id, kind, 1.0, {"provider": provider, "purpose": purpose, "latency_ms": round(ms)})
+                await self._usage(tenant_id, kind, 1.0, {"provider": provider, "purpose": purpose, "latency_ms": round(ms), **(usage or {})})
             except Exception:
                 pass
 
@@ -215,7 +318,10 @@ class LLMGateway:
         queue = [p for p in pool if not self._cooling(p, "gen")] or list(pool)                  # all cooling => still try
         running: dict[asyncio.Task, tuple] = {}
 
+        first: list[str] = []
+
         def start(p) -> None:
+            first.append(p.name)
             call = p.generate(system=system, prompt=prompt, json_mode=json_mode, max_tokens=max_tokens, temperature=temperature)
             running[asyncio.ensure_future(asyncio.wait_for(call, self.timeout))] = (p, loop.time())
 
@@ -241,8 +347,9 @@ class LLMGateway:
                                                    cooldown_s=self.cooldown)
                         continue
                     self._clear(p, "gen")
-                    await self._meter(tenant_id, "llm_call", p.name, purpose, (loop.time() - t0) * 1000)
-                    if (failed or slow) and self.events:
+                    await self._meter(tenant_id, "llm_call", p.name, purpose, (loop.time() - t0) * 1000,
+                                      getattr(text, "usage", None) or {"model": getattr(p, "model", None)})
+                    if (failed or p.name != first[0]) and self.events:
                         await self.events.warn("LLM_FALLBACK_USED", tenant_id=tenant_id, provider=p.name, failed=failed,
                                                slow=[n for n in slow if n != p.name])
                     return text, p.name
@@ -278,15 +385,21 @@ class LLMGateway:
 
     async def summarize(self, tenant_id: str, transcript: str) -> str:
         try:
-            text, _ = await self.generate(tenant_id, system="You compress conversations. Be factual; keep names, numbers, preferences, decisions.",
-                                          prompt=f"Update the running summary (3-6 sentences).\n\n{transcript}\n\nSummary:", max_tokens=300, temperature=0.2, purpose="summary")
+            text, _ = await self.generate(tenant_id, system=SUMMARY_SYSTEM, prompt=SUMMARY_PROMPT.format(transcript=transcript),
+                                          max_tokens=300, temperature=0.2, purpose="summary")
             return text
         except LLMUnavailable:
             return ""
 
     async def embed(self, tenant_id: str, text: str, *, fail_fast: bool = False, kind: str = "query") -> list[float]:
         """`fail_fast=True` (live turns) skips providers whose embedding just failed. Activation leaves it False: seeding must try
-        every document rather than abort a whole sync because one call blipped."""
+        every document rather than abort a whole sync because one call blipped. Search (query) vectors are cached for an hour
+        (audit HZ-020); document vectors are not (activation already skips unchanged documents by hash)."""
+        if kind == "query":
+            hit = self._embed_cache.get(text)
+            if hit and self._now() - hit[0] < EMBED_CACHE_SECONDS:
+                self._embed_cache.move_to_end(text)
+                return hit[1]
         last: Exception | None = None
         for p in self.providers:
             if fail_fast and self._cooling(p, "embed"):
@@ -298,8 +411,13 @@ class LLMGateway:
             try:
                 v = await asyncio.wait_for(p.embed(text, self.dims, kind), self.timeout)
                 self._clear(p, "embed")
+                if kind == "query":
+                    self._embed_cache[text] = (self._now(), v)
+                    self._embed_cache.move_to_end(text)
+                    while len(self._embed_cache) > EMBED_CACHE_SIZE:
+                        self._embed_cache.popitem(last=False)
                 self._last_embed_error.pop(p.name, None)
-                await self._meter(tenant_id, "embedding", p.name, "embed", 0)
+                await self._meter(tenant_id, "embedding", p.name, "embed", 0, {"model": getattr(p, "embedding_model", None)} if getattr(p, "embedding_model", None) else None)
                 return v
             except NotImplementedError:
                 continue

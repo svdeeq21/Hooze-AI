@@ -6,6 +6,7 @@ import { ago, cx, errMsg } from "../../lib/util";
 import { portal, type Conversation, type Message } from "../api";
 import { Segmented, fmtDate, stageLabel, stageTone, systemText, useMe } from "../common";
 import { Icon } from "../icons";
+import { live } from "../../lib/poll";
 
 const route = getRouteApi("/portal/conversations");
 const who = (c: Conversation) => c.contact?.name || (c.contact?.phone ? `+${c.contact.phone}` : "Customer");
@@ -18,7 +19,7 @@ export default function Conversations() {
   const s = route.useSearch();
   const nav = route.useNavigate();
   const status = s.status ?? "";
-  const list = useQuery({ queryKey: ["portal", "conversations", status], queryFn: () => portal.conversations(status || undefined), refetchInterval: 15_000 });
+  const list = useQuery({ queryKey: ["portal", "conversations", status], queryFn: () => portal.conversations(status || undefined), ...live(15_000) });
   const open = (id?: string) => nav({ search: (x) => ({ ...x, c: id }) });
 
   return (
@@ -60,7 +61,7 @@ function Thread({ id, onBack }: { id: string; onBack: () => void }) {
   const toast = useToast();
   const [text, setText] = useState("");
   const end = useRef<HTMLDivElement>(null);
-  const q = useQuery({ queryKey: ["portal", "messages", id], queryFn: () => portal.messages(id), refetchInterval: 8_000 });
+  const q = useQuery({ queryKey: ["portal", "messages", id], queryFn: () => portal.messages(id), ...live(8_000) });
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [q.data?.messages.length]);
   const refresh = () => { qc.invalidateQueries({ queryKey: ["portal", "messages", id] }); qc.invalidateQueries({ queryKey: ["portal", "conversations"] }); };
   const send = useMutation({ mutationFn: () => portal.send(id, text.trim()), onSuccess: () => { setText(""); toast("ok", "Sent. The assistant is paused for this customer."); refresh(); }, onError: (e) => toast("bad", errMsg(e)) });

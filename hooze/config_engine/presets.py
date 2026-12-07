@@ -40,6 +40,8 @@ REAL_ESTATE_INVENTORY = Inventory(
             "maitama": ["asokoro", "wuse 2", "katampe", "jabi"], "asokoro": ["maitama", "guzape"], "wuse 2": ["maitama", "jabi", "utako"], "jabi": ["utako", "wuse 2", "life camp"],
             "gwarinpa": ["life camp", "jahi", "kado"], "katampe": ["maitama", "jahi", "mabushi"], "guzape": ["asokoro", "apo"]},
     price_tolerance=0.15,
+    type_families={"land": ["land"], "homes": ["flat", "duplex", "terrace", "detached", "semi-detached", "bungalow", "penthouse", "studio", "mini-flat"],
+                   "commercial": ["office", "shop"]},
 )
 
 REAL_ESTATE_SLOTS = [
@@ -51,3 +53,16 @@ REAL_ESTATE_SLOTS = [
 PRESETS = {
     "real_estate": {"inventory": REAL_ESTATE_INVENTORY, "qualification_slots": REAL_ESTATE_SLOTS, "booking_label": "inspection"},
 }
+
+
+def default_type_families(item_types) -> dict[str, list[str]]:
+    """Families for an inventory saved before `type_families` existed (or saved without them): those of the preset its item types came from
+    (most of its types are that preset's), limited to the types it has. An inventory from no preset gets none: any type may stand in for
+    another, as before."""
+    keys = {str(k) for k in (item_types or {})}
+    for p in PRESETS.values():
+        fam = p["inventory"].type_families
+        known = {t for ts in fam.values() for t in ts}
+        if fam and keys and len(keys & known) >= max(2, 0.6 * len(keys)):
+            return {f: [t for t in ts if t in keys] for f, ts in fam.items() if any(t in keys for t in ts)}
+    return {}

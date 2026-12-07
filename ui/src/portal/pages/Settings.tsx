@@ -1,21 +1,32 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, ErrorBox, Field, Input, Loading, Toggle, useToast } from "../../components/ui";
+import { Button, ErrorBox, Field, Input, Loading, Toggle, useToast, Select } from "../../components/ui";
 import { errMsg } from "../../lib/util";
 import { PasswordInput, passwordProblem } from "../../auth/PasswordInput";
 import { portal } from "../api";
 import { ROLE_HELP, ROLE_LABEL, cap, fmtDate, nouns, useMe, words } from "../common";
 import { startTour } from "../Tour";
+import { WhatsAppSection } from "../WhatsAppConnection";
 
 const KINDS = (booking: string) => [
   { id: "lead_new", label: "A new enquiry arrives" },
   { id: "lead_assigned", label: "A lead is assigned to me" },
   { id: "handoff", label: "A customer asks for a person" },
+  { id: "customer_waiting", label: "A customer writes in a chat the team took over" },
+  { id: "handoff_resumed", label: "The assistant takes a quiet chat back" },
+  { id: "reply_overdue", label: "A customer in a taken-over chat waits past the reply target" },
+  { id: "lead_returned", label: "A past customer comes back" },
   { id: "inspection_requested", label: `A ${booking} is requested` },
   { id: "inspection_assigned", label: `A ${booking} is assigned to me or moved` },
+  { id: "listing_match", label: "Something new matches what an open lead asked for" },
   { id: "listing_unavailable_with_inspections", label: `Something with open ${booking}s goes off the market` },
   { id: "password_reset_request", label: "A team member asks for a password reset" },
 ];
+
+const HANDBACK: [string, string][] = [["4", "Answer again after 4 hours"], ["12", "Answer again after 12 hours"], ["24", "Answer again after 24 hours"],
+  ["48", "Answer again after 2 days"], ["72", "Answer again after 3 days"], ["0", "Never: the chat stays with the team until someone hands it back"]];
+
+const REPLY_TARGET: [string, string][] = [["10", "10 minutes"], ["15", "15 minutes"], ["30", "30 minutes"], ["60", "1 hour"], ["120", "2 hours"], ["0", "Off: no reminder"]];
 
 function Section({ title, children, id }: { title: string; children: React.ReactNode; id: string }) {
   return <section className="rounded-2xl border border-line bg-panel p-5" aria-labelledby={id}><h2 id={id} className="mb-4 font-display text-sm font-semibold tracking-wide">{title}</h2>{children}</section>;
@@ -33,7 +44,12 @@ export default function Settings() {
   const agency = useQuery({ queryKey: ["portal", "settings"], queryFn: portal.settings });
   const [esc, setEsc] = useState({ name: "", phone: "", email: "" });
   const [auto, setAuto] = useState(false);
-  useEffect(() => { const s = agency.data?.settings; if (s) { setEsc({ name: s.escalation?.name ?? "", phone: s.escalation?.phone ?? "", email: s.escalation?.email ?? "" }); setAuto(!!s.auto_assign); } }, [agency.data]);
+  const [handback, setHandback] = useState("24");
+  const [replyTarget, setReplyTarget] = useState("30");
+  useEffect(() => {
+    const s = agency.data?.settings;
+    if (s) { setEsc({ name: s.escalation?.name ?? "", phone: s.escalation?.phone ?? "", email: s.escalation?.email ?? "" }); setAuto(!!s.auto_assign); setHandback(String(agency.data!.handback_hours)); setReplyTarget(String(agency.data!.reply_target_minutes ?? 30)); }
+  }, [agency.data]);
 
   const saveProfile = useMutation({ mutationFn: () => portal.updateMe({ name: profile.name.trim(), phone: profile.phone.trim() }), onSuccess: () => { toast("ok", "Profile saved"); refresh(); }, onError: (e) => toast("bad", errMsg(e)) });
   const savePrefs = useMutation({ mutationFn: (m: string[]) => portal.updateMe({ notification_prefs: { muted: m } }), onSuccess: () => { refresh(); qc.invalidateQueries({ queryKey: ["portal", "notifications"] }); }, onError: (e) => toast("bad", errMsg(e)) });
@@ -43,7 +59,7 @@ export default function Settings() {
     onError: (e) => setPwErr(errMsg(e)),
   });
   const saveAgency = useMutation({
-    mutationFn: () => portal.patchSettings({ escalation: { name: esc.name.trim(), phone: esc.phone.trim(), email: esc.email.trim() }, auto_assign: auto }),
+    mutationFn: () => portal.patchSettings({ escalation: { name: esc.name.trim(), phone: esc.phone.trim(), email: esc.email.trim() }, auto_assign: auto, handback_hours: Number(handback), reply_target_minutes: Number(replyTarget) }),
     onSuccess: () => { toast("ok", "Agency settings saved"); qc.invalidateQueries({ queryKey: ["portal", "settings"] }); },
     onError: (e) => toast("bad", errMsg(e)),
   });
@@ -97,6 +113,8 @@ export default function Settings() {
           <div className="mt-4"><Button onClick={() => startTour(true)}>Show the tour again</Button></div>
         </Section>
 
+        {can("settings.write") && <Section title="WhatsApp" id="whatsapp-h"><WhatsAppSection /></Section>}
+
         {can("settings.write") && (
           <Section title="Hand-offs and assignment" id="agency-h">
             {agency.isLoading ? <Loading /> : agency.error ? <ErrorBox error={agency.error} /> : (
@@ -107,6 +125,17 @@ export default function Settings() {
                   <Field label="Phone"><Input value={esc.phone} onChange={(e) => setEsc({ ...esc, phone: e.target.value })} inputMode="tel" maxLength={120} /></Field>
                   <Field label="E-mail"><Input type="email" value={esc.email} onChange={(e) => setEsc({ ...esc, email: e.target.value })} maxLength={120} /></Field>
                 </div>
+                <Field label="When the team takes a chat over and then goes quiet" hint="If a customer writes again after this long with no reply from your team, the assistant answers them again and you're told. You can take the chat back at any time.">
+                  <Select value={handback} onChange={(e) => setHandback(e.target.value)}>
+                    {HANDBACK.concat(HANDBACK.some(([v]) => v === handback) ? [] : [[handback, `Answer again after ${handback} hours`]])
+                      .map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                  </Select>
+                </Field>
+                <Field label="Reply target for chats the team takes over" hint="If a customer waits longer than this for a person to answer, the team is reminded here and on the staff WhatsApp numbers. The customer is never messaged by it.">
+                  <Select value={replyTarget} onChange={(e) => setReplyTarget(e.target.value)}>
+                    {REPLY_TARGET.concat(REPLY_TARGET.some(([v]) => v === replyTarget) ? [] : [[replyTarget, `${replyTarget} minutes`]]).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                  </Select>
+                </Field>
                 <Toggle checked={auto} onChange={setAuto} label="Share new leads out automatically among available team members" />
                 <p className="text-xs text-muted">WhatsApp alerts to staff numbers: {agency.data!.staff_alert_numbers} number(s) set up by Hooze. Assistant mode: {words(agency.data!.assistant_mode) || "—"}.</p>
                 <div className="flex justify-end"><Button type="submit" variant="primary" busy={saveAgency.isPending}>Save</Button></div>

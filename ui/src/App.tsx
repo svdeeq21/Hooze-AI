@@ -8,6 +8,7 @@ import { ToastProvider } from "./components/ui";
 import Login from "./auth/Login";
 import TokenPage from "./auth/TokenPage";
 import PublicDemo from "./pages/PublicDemo";
+import { watchActivity } from "./lib/poll";
 
 export const makeQueryClient = () => new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false, staleTime: 3000 } } });
 
@@ -31,6 +32,7 @@ export function App({ client }: { client: QueryClient }) {
   const path = useSyncExternalStore(subscribe, currentPath);
   const [opAuthed, setOpAuthed] = useState(!!getSession());
   const [portalAuthed, setPortalAuthed] = useState(!!getPortalSession());
+  useEffect(() => watchActivity(client), [client]);   // idle tabs poll slowly, and refresh the moment someone is back
   useEffect(() => { const h = () => { client.clear(); setOpAuthed(false); }; window.addEventListener("hooze:logout", h); return () => window.removeEventListener("hooze:logout", h); }, [client]);
   useEffect(() => { const h = () => { client.clear(); setPortalAuthed(false); }; window.addEventListener("hooze:portal-logout", h); return () => window.removeEventListener("hooze:portal-logout", h); }, [client]);
   // a team member who opens the site's root while signed in to the portal goes to the portal

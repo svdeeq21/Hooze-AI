@@ -1,0 +1,61 @@
+# Runs every test on each push and pull request. Everything here runs on in-memory fakes: no Supabase, WhatsApp, Paystack or model keys
+# are used or needed, and none should ever be added as secrets for this workflow (the repository is public; a pull request from a fork
+# could read them).
+name: CI
+
+on:
+  push:
+    branches: [testing-sandbox, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Tests
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest -q -p no:cacheprovider tests
+
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5           # the UI tests drive the real API (scripts/demo_server.py, in-memory data)
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r ../requirements-dev.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"           # vitest 5 and jsdom 30 need Node 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - name: Tests
+        env:
+          HOOZE_PYTHON: python
+          PYTHONUTF8: "1"
+        run: npx vitest run
+      - run: npm run build

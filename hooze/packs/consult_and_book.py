@@ -6,12 +6,16 @@ CALL_INVITE->BOOKING, DEAD->LOST); the PD rules survive as edges:
   * "show me"/a shared record from any early state -> PRESENTING; there is NO edge back to DISCOVERY
     from PRESENTING or later (pd's "DISCOVERY never after PITCH" as graph structure).
   * a booking intent from any active state jumps to BOOKING (pd's viewing-request hard interrupt).
+  * BOOKED and LOST end a sale, not the customer (audit HZ-013): someone whose visit is booked can ask about another option, book
+    another visit or move theirs; someone who said no can come back. "ok, thanks, bye" after a no never reopens anything.
+  * share_item (offerings in the configuration) and share_listing (live listings) are the same step: showing an option.
 Real estate, dental, schools, car dealers, salons and clinics are all this pack with different data.
 """
 from hooze.packs import Pack
 from hooze.runtime.playbook import Condition as C, PlaybookSpec, StateSpec as S, Transition as T
 
 ACTIVE = ["NEW", "DISCOVERY", "PRESENTING", "REFINING", "CONFIRMING", "BOOKING", "NURTURE"]
+SHARE = ["share_item", "share_listing"]
 
 PLAYBOOK = PlaybookSpec(
     initial="NEW",
@@ -19,7 +23,7 @@ PLAYBOOK = PlaybookSpec(
         S(name="NEW", goal="Welcome them briefly and find out what they're looking for. One question only."),
         S(name="DISCOVERY", goal="Understand their needs through natural conversation, one question at a time. Infer instead of interrogating; record what they state with record_slots.",
           idle_after_hours=24, nudges=["Hi {name}, just checking in — are you still looking? Tell me what matters most and I'll narrow it down.", "Hi {name}, happy to keep helping whenever you're ready.", "Hi {name}, last check-in from me — message anytime if you'd like to continue."]),
-        S(name="PRESENTING", goal="Present verified records that fit what they told you (propose share_item). Do not re-ask qualifying questions. Flag anything that doesn't match their stated requirements.",
+        S(name="PRESENTING", goal="Present verified records that fit what they told you (propose sharing them). Do not re-ask qualifying questions. Flag anything that doesn't match their stated requirements.",
           idle_after_hours=48, nudges=["Hi {name}, did you get a chance to look at what I sent? Happy to answer any questions.", "Hi {name}, want me to show you a couple of other options?", "Hi {name}, shall I keep an eye out for something closer to what you want?"]),
         S(name="REFINING", goal="They want something different. Ask what to change (one question), then present better-fitting records.", idle_after_hours=48,
           nudges=["Hi {name}, I've got a few more options that might fit better — want to see them?", "Hi {name}, still looking? Tell me what to adjust and I'll refine it.", "Hi {name}, I'm here whenever you want to continue."]),
@@ -29,20 +33,27 @@ PLAYBOOK = PlaybookSpec(
           nudges=["Hi {name}, what day works best for you? I'll lock in the request with the team."]),
         S(name="NURTURE", goal="Not ready yet. Stay light, no pressure; answer questions and keep the door open.", idle_after_hours=120,
           nudges=["Hi {name}, a quick note from us — if your plans have moved forward, I'm glad to pick up where we left off."]),
-        S(name="BOOKED", terminal=True, goal="Request submitted. Answer questions; the team will confirm the slot."),
-        S(name="LOST", terminal=True, goal="Customer opted out or is no longer interested. Do not pursue."),
+        S(name="BOOKED", terminal=True, goal="Their request is with the team, who will confirm the time. Answer questions about it. If they want something else, "
+                                              "another option or another visit, help them exactly as you would a new enquiry."),
+        S(name="LOST", terminal=True, goal="They said they're not interested: never chase them. If they write again with a question or new interest, "
+                                            "welcome them back and help them fully, as a new enquiry."),
     ],
     transitions=[
-        T(**{"from": ["*"], "to": "BOOKED", "when": C(tool_ok=["request_booking"])}),
+        T(**{"from": ["*", "LOST", "BOOKED"], "to": "BOOKED", "when": C(tool_ok=["request_booking"])}),
         T(**{"from": ["*"], "to": "LOST", "when": C(intent_in=["not_interested"])}),
         T(**{"from": ACTIVE, "to": "BOOKING", "when": C(intent_in=["booking"])}),
-        T(**{"from": ["NEW", "DISCOVERY", "REFINING", "NURTURE"], "to": "PRESENTING", "when": C(tool_ok=["share_item"])}),
+        # a customer who comes back (HZ-013): only on something real, never on "ok thanks"
+        T(**{"from": ["LOST", "BOOKED"], "to": "PRESENTING", "when": C(tool_ok=SHARE)}),
+        T(**{"from": ["LOST", "BOOKED"], "to": "BOOKING", "when": C(intent_in=["booking"], substantive=True)}),
+        T(**{"from": ["LOST", "BOOKED"], "to": "DISCOVERY", "when": C(tool_ok=["update_requirements"])}),
+        T(**{"from": ["LOST"], "to": "DISCOVERY", "when": C(intent_in=["greeting", "question", "objection", "other"], substantive=True)}),
+        T(**{"from": ["NEW", "DISCOVERY", "REFINING", "NURTURE"], "to": "PRESENTING", "when": C(tool_ok=SHARE)}),
         T(**{"from": ["NEW", "DISCOVERY", "BOOKING"], "to": "NURTURE", "when": C(keywords_any=[r"\bjust (browsing|looking)\b", r"\bnot ready\b", r"\bmaybe later\b", r"\bnot now\b"])}),
         T(**{"from": ["NEW"], "to": "DISCOVERY", "when": C(always=True)}),
         T(**{"from": ["DISCOVERY"], "to": "PRESENTING", "when": C(slots_complete=True)}),
         T(**{"from": ["PRESENTING"], "to": "CONFIRMING", "when": C(always=True)}),
         T(**{"from": ["CONFIRMING"], "to": "REFINING", "when": C(keywords_any=[r"\bnot really\b", r"\bnot quite\b", r"\bsomething else\b", r"\bother options\b", r"\bnot this\b", r"\bnot for me\b"])}),
-        T(**{"from": ["REFINING"], "to": "PRESENTING", "when": C(tool_ok=["share_item"])}),
+        T(**{"from": ["REFINING"], "to": "PRESENTING", "when": C(tool_ok=SHARE)}),
         T(**{"from": ["NURTURE"], "to": "DISCOVERY", "when": C(intent_in=["question", "order"])}),
     ],
 )

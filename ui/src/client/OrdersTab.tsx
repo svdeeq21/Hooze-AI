@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Order } from "../lib/api";
 import { ago, cx, errMsg, naira, when } from "../lib/util";
 import { Badge, Button, Card, Empty, ErrorBox, Loading, Modal, StatusBadge, useToast } from "../components/ui";
+import { live } from "../lib/poll";
 
 const FILTERS: { id: string; label: string; statuses: string }[] = [
   { id: "new", label: "New (paid)", statuses: "PAID" }, { id: "prep", label: "Preparing", statuses: "PREPARING" }, { id: "ready", label: "Ready", statuses: "READY" },
@@ -17,7 +18,7 @@ const NEXT: Record<string, { to: string; label: string; primary?: boolean }[]> =
 export default function OrdersTab({ id, currency }: { id: string; currency: string }) {
   const [f, setF] = useState("new");
   const [open, setOpen] = useState<string | null>(null);
-  const q = useQuery({ queryKey: ["orders", id], queryFn: () => api.orders(id, "all"), refetchInterval: 10000 });
+  const q = useQuery({ queryKey: ["orders", id], queryFn: () => api.orders(id, "all"), ...live(10000) });
   if (q.isLoading) return <Loading />;
   if (q.error) return <ErrorBox error={q.error} retry={() => q.refetch()} />;
   const all = q.data ?? [];

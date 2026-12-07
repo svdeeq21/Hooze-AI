@@ -7,9 +7,29 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from hooze.api import admin, internal, operator, portal, webchat, webhooks
+from hooze.api import admin, ingest, internal, operator, portal, webchat, webhooks
 from hooze.api.deps import Container, build_container
+from hooze.kernel.db import close_client
+from hooze.kernel.locks import close_redis
 from hooze.settings import get_settings
+
+
+async def check_models(c: Container) -> dict:
+    """Run once in the background at start-up (audit HZ-038). Every failing model is logged as an ERROR, which alerts the operator."""
+    try:
+        res = await c.llm.probe(at=c.clock().isoformat())
+    except Exception as e:                                           # the check itself must never take the app down
+        await c.events.warn("LLM_MODEL_CHECK_CRASHED", error=str(e)[:200])
+        return {}
+    for r in res.get("results") or []:
+        if not r["ok"]:
+            await c.events.error("LLM_MODEL_CHECK_FAILED", provider=r["provider"], model=r.get("model"), error=r.get("error"))
+        if r.get("embedding_ok") is False:
+            await c.events.error("LLM_MODEL_CHECK_FAILED", provider=r["provider"], model=r.get("embedding_model"), kind="embedding",
+                                 error=r.get("embedding_error"))
+    if res.get("ok"):
+        await c.events.info("LLM_MODEL_CHECK_OK", models=[r.get("model") for r in res["results"]])
+    return res
 
 
 def create_app(container: Optional[Container] = None) -> FastAPI:
@@ -22,19 +42,23 @@ def create_app(container: Optional[Container] = None) -> FastAPI:
         app.state.container = await build_container(s)
         c = app.state.container
         task = asyncio.create_task(c.maintenance.loop()) if (s.maintenance_enabled and c.maintenance) else None
+        probe = asyncio.create_task(check_models(c)) if (getattr(s, "llm_startup_check", True) and hasattr(c.llm, "probe")) else None
         if not c.alerts.sinks:
             await c.events.warn("ALERTS_NOT_CONFIGURED", note="set ALERT_WHATSAPP_NUMBERS and/or ALERT_EMAIL_TO + RESEND_API_KEY")
         try:
             yield
         finally:
-            if task:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            for t in (task, probe):
+                if t:
+                    t.cancel()
+                    await asyncio.gather(t, return_exceptions=True)
             for w in (c.writers or []):          # don't lose the last second of logs on a normal restart
                 try:
                     await w.flush()
                 except Exception:
                     pass
+            await close_redis()                  # then release the shared HTTP connections (audit HZ-031/032)
+            await close_client()
 
     app = FastAPI(title="Hooze Platform", version="0.1.0", lifespan=None if container else lifespan, docs_url=None if get_settings().is_production else "/docs")
     if container:
@@ -56,7 +80,8 @@ def create_app(container: Optional[Container] = None) -> FastAPI:
     if origins:     # Only the dashboard's own origin(s) may call the API from a browser.
         app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], max_age=600,
                            allow_headers=["x-api-key", "authorization", "content-type", "ngrok-skip-browser-warning"])
-    for r in (webhooks.router, webchat.router, portal.router, operator.router, admin.router, internal.router):     # operator BEFORE admin: literal paths beat `{action}`
+    # operator BEFORE admin: literal paths beat `{action}`. ingest = the website listings feed (server-to-server: no browser origin needs it).
+    for r in (webhooks.router, webchat.router, portal.router, ingest.router, operator.router, admin.router, internal.router):
         app.include_router(r)
 
     @app.get("/health")

@@ -7,8 +7,9 @@ let proc: ChildProcess | undefined;
 
 export async function setup() {
   const root = path.resolve(__dirname, "../..");
-  const py = process.env.HOOZE_PYTHON || "python3";
-  proc = spawn(py, ["-m", "scripts.demo_server"], { cwd: root, env: { ...process.env, DEMO_PORT: String(PORT), DEMO_KEY: "test-key" }, stdio: ["ignore", "pipe", "pipe"] });
+  // "python3" on Windows is usually the Microsoft Store stub, not Python (HZ-036); HOOZE_PYTHON overrides either default
+  const py = process.env.HOOZE_PYTHON || (process.platform === "win32" ? "python" : "python3");
+  proc = spawn(py, ["-m", "scripts.demo_server"], { cwd: root, env: { ...process.env, DEMO_PORT: String(PORT), DEMO_KEY: "test-key", PYTHONUTF8: "1" }, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   proc.stdout?.on("data", (d) => (log += d)); proc.stderr?.on("data", (d) => (log += d));
   for (let i = 0; i < 80; i++) {

@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from hooze.capabilities.base import Capability, GateResult, StaffCommand, register
 from hooze.capabilities.order_messages import format_checkout, format_item_caption, format_menu, format_receipt
-from hooze.kernel.db import first
+from hooze.kernel.db import fetch_all, first
 from hooze.payments.base import fmt_money
 from hooze.runtime import guards
 from hooze.runtime.actions import Tool
@@ -34,6 +34,8 @@ from hooze.runtime.models import BusinessRuleError, ToolResult
 CANCEL_RE = re.compile(r"\b(cancel|start over|never\s*mind|nevermind|forget it|undo)\b", re.I)
 REPEAT_RE = re.compile(r"\b(again|same (order|thing)|repeat (that|it|the order)|do (it|that) again)\b", re.I)
 ADD_CLAIM = [r"\b(added|adding|i'?ve added|removed|removing|updated your (cart|order))\b"]
+PAID_STATES = ("PAID", "PREPARING", "READY", "COMPLETED")
+RECEIPT_MAX_ATTEMPTS = 10           # then a person is asked to message the customer (HZ-024)
 
 
 def line_total_minor(unit_minor: int, modifier_minors: list[int], quantity: int) -> int:
@@ -133,10 +135,11 @@ class OrderingCapability(Capability):
         db = self.ctx.db
         def q(t):
             b = db.table(t).select("*")
-            return b if include_unavailable else b.eq("available", True)
-        products = (await q("products").execute()).data or []
-        groups = (await db.table("modifier_groups").select("*").execute()).data or []
-        mods = (await q("modifiers").execute()).data or []
+            return (b if include_unavailable else b.eq("available", True)).order("id")
+        # paged (audit HZ-018): past 1,000 rows the assistant used to never see the rest of the menu or their options
+        products = await fetch_all(lambda: q("products"))
+        groups = await fetch_all(lambda: db.table("modifier_groups").select("*").order("id"))
+        mods = await fetch_all(lambda: q("modifiers"))
         for p in sorted(products, key=lambda x: x.get("sort_order", 0)):
             p["groups"] = sorted([{**g, "modifiers": sorted([m for m in mods if m["group_id"] == g["id"]], key=lambda m: m.get("sort_order", 0))}
                                   for g in groups if g["product_id"] == p["id"]], key=lambda g: g.get("sort_order", 0))
@@ -511,6 +514,8 @@ class OrderingCapability(Capability):
                                                        "The order is already marked paid — please refund the second payment in Paystack.")
                     return None
             await self.ctx.events.info("PAYMENT_DUPLICATE_IGNORED", tenant_id=self.ctx.tenant_id, reference=reference)
+            # The first confirmation may have marked the order PAID and then failed to reach the customer: a redelivery is a free retry.
+            await self._receipt_if_owed(pay["order_id"])
             return None                                   # exactly-once: a redelivery finds the row already PAID
         if late:
             await self.ctx.events.warn(f"PAYMENT_AFTER_{late}", tenant_id=self.ctx.tenant_id, reference=reference, ref_type="order", ref_id=pay["order_id"])
@@ -524,15 +529,55 @@ class OrderingCapability(Capability):
                  else "\n📩 DIGITAL: sent to the customer automatically" if method == "DIGITAL" else "\n🏠 PICKUP")
         late_note = (f"\n⚠️ This checkout had {'expired' if late == 'EXPIRED' else 'been cancelled'} before the customer paid — the money WAS received. Fulfil the order or refund it in Paystack.") if late else ""
         await self.ctx.outbox.notify_staff(f"🔔 New paid order — {fmt_money(order['subtotal_minor'], cur)}{'' if method == 'DIGITAL' else ' (food only)'}\n{(contact or {}).get('display_name') or (contact or {}).get('phone')}\n{summary}{extra}{late_note}")
-        if contact:
-            msg = format_receipt(self.ctx.config.persona.business_name, its, order["subtotal_minor"], order.get("fulfillment_method"), cur)
+        await self.ctx.events.info("ORDER_PAID", tenant_id=self.ctx.tenant_id, ref_type="order", ref_id=order["id"])
+        await self._send_receipt(order, contact, its)
+        return order
+
+    async def _send_receipt(self, order: dict, contact: Optional[dict], its: list[dict]) -> bool:
+        """The receipt (and any digital product) for a PAID order, exactly once (audit HZ-024). The order carries `receipt_sent_at`
+        (migrations/0012) until the customer actually has it: a WhatsApp failure here is recorded, never raised, and the tick and any
+        redelivered payment webhook retry it. Before 0012 the column is missing and this behaves as before: one attempt."""
+        if not contact:
+            return False
+        try:
+            msg = format_receipt(self.ctx.config.persona.business_name, its, order["subtotal_minor"], order.get("fulfillment_method"), self.ctx.config.currency)
             # reply from the number this customer ordered on (a tenant may run several)
             convs = (await self.ctx.db.table("conversations").select("id,channel_id,last_inbound_at").eq("contact_id", contact["id"]).execute()).data or []
             conv = max(convs, key=lambda c: c.get("last_inbound_at") or "", default=None)
-            await self.ctx.outbox.send(contact["phone"], msg, conv["channel_id"] if conv else None, conversation_id=conv["id"] if conv else None)
+            if not await self.ctx.outbox.send(contact["phone"], msg, conv["channel_id"] if conv else None, conversation_id=conv["id"] if conv else None):
+                raise RuntimeError("no WhatsApp number is connected to send it from")
+        except Exception as e:
+            attempts = int(order.get("receipt_attempts") or 0) + 1
+            await self.ctx.events.error("RECEIPT_SEND_FAILED", tenant_id=self.ctx.tenant_id, ref_type="order", ref_id=order["id"], attempt=attempts, error=str(e)[:160])
+            try:
+                await self.ctx.db.table("orders").update({"receipt_attempts": attempts}).eq("id", order["id"]).execute()
+            except Exception:
+                pass
+            if attempts == RECEIPT_MAX_ATTEMPTS:
+                await self.ctx.outbox.notify_staff(f"⚠️ A customer paid ({fmt_money(order['subtotal_minor'], self.ctx.config.currency)}) but their receipt could not be sent "
+                                                   f"after {attempts} tries. Please message +{contact['phone']} yourself.")
+            return False
+        claimed = True
+        try:            # conditional: two retries racing each other deliver the digital links only once
+            claimed = bool((await self.ctx.db.table("orders").update({"receipt_sent_at": self.ctx.clock().isoformat()}).eq("id", order["id"])
+                            .is_("receipt_sent_at", "null").execute()).data)
+        except Exception:
+            pass                                          # migration 0012 not applied: a single attempt, as before
+        if claimed:
             await self._deliver_digital(contact, its, conv)
-        await self.ctx.events.info("ORDER_PAID", tenant_id=self.ctx.tenant_id, ref_type="order", ref_id=order["id"])
-        return order
+        return True
+
+    async def _receipt_if_owed(self, order_id: str) -> None:
+        try:
+            order = first(await self.ctx.db.table("orders").select("*").eq("id", order_id).limit(1).execute())
+        except Exception:
+            return
+        if not order or "receipt_sent_at" not in order or order.get("receipt_sent_at") or order.get("status") not in PAID_STATES:
+            return
+        if int(order.get("receipt_attempts") or 0) >= RECEIPT_MAX_ATTEMPTS:
+            return
+        contact = first(await self.ctx.db.table("contacts").select("*").eq("id", order["contact_id"]).limit(1).execute())
+        await self._send_receipt(order, contact, await self.items(order["id"]))
 
     async def _deliver_digital(self, contact: dict, items: list[dict], conv: Optional[dict]) -> None:
         """Paid and verified: send each digital product's link, once per product. A failure here is alerted, never retried blindly
@@ -558,7 +603,25 @@ class OrderingCapability(Capability):
         stale = (await self.ctx.db.table("orders").select("id").eq("status", "PAYMENT_PENDING").lt("updated_at", cutoff).execute()).data or []
         for o in stale:
             await self.ctx.db.table("orders").update({"status": "EXPIRED"}).eq("id", o["id"]).eq("status", "PAYMENT_PENDING").execute()
-        return {"expired": len(stale)}
+        return {"expired": len(stale), "receipts_resent": await self._retry_receipts()}
+
+    async def _retry_receipts(self) -> int:
+        """Paid orders whose receipt never reached the customer (HZ-024): paid at least a minute ago (the webhook's own attempt is over),
+        at most two days ago, fewer than RECEIPT_MAX_ATTEMPTS tries. Needs migration 0012; without it there is nothing to find."""
+        now = self.ctx.clock()
+        try:
+            owed = (await self.ctx.db.table("orders").select("id, receipt_attempts").in_("status", list(PAID_STATES)).is_("receipt_sent_at", "null")
+                    .lt("paid_at", (now - timedelta(minutes=1)).isoformat()).gt("paid_at", (now - timedelta(days=2)).isoformat())
+                    .lt("receipt_attempts", RECEIPT_MAX_ATTEMPTS).limit(50).execute()).data or []
+        except Exception:
+            return 0
+        sent = 0
+        for o in owed:
+            before = self.ctx.clock()
+            await self._receipt_if_owed(o["id"])
+            row = first(await self.ctx.db.table("orders").select("receipt_sent_at").eq("id", o["id"]).limit(1).execute()) or {}
+            sent += bool(row.get("receipt_sent_at")) and str(row["receipt_sent_at"]) >= before.isoformat()
+        return sent
 
     def staff_commands(self) -> list[StaffCommand]:
         async def set_item(m, actor, available: bool) -> str:

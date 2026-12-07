@@ -51,7 +51,8 @@ describe("overview and clients", () => {
     await openPath("/");
     expect(await screen.findByText("Clients live")).toBeInTheDocument();
     expect(await screen.findByText("Savoury Spud")).toBeInTheDocument();
-    expect(screen.getByText("Praise Dynasty Properties")).toBeInTheDocument();
+    // the name is also on the failed-message row once the queue loads: the client list entry is the link
+    expect(await screen.findByRole("link", { name: "Praise Dynasty Properties" })).toBeInTheDocument();
     expect(await screen.findByText(/payment unknown reference/i)).toBeInTheDocument();     // seeded ERROR event surfaces as a problem
   });
   it("creates a client, shows the key once, and lands on Setup", async () => {

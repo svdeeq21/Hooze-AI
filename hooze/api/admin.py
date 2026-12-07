@@ -212,7 +212,8 @@ async def pause_resume(tenant_id: str, conversation_id: str, action: str, reques
         raise HTTPException(404, "not found")
     paused = action == "pause"
     try:
-        await set_ai_paused(db, conv["contact_id"], paused, conversation_id=conversation_id)
+        await set_ai_paused(db, conv["contact_id"], paused, conversation_id=conversation_id,
+                            note="The team took over this chat." if paused else "The team handed the chat back to the assistant.")
     except Exception as e:
         await get_container(request).events.error("HANDOFF_TOGGLE_FAILED", tenant_id=tenant_id, conversation=conversation_id, paused=paused, error=str(e)[:200])
         raise HTTPException(500, f"Couldn't {action} this chat. Nothing was confirmed — try again.")
@@ -272,12 +273,25 @@ async def usage(tenant_id: str, request: Request, since: Optional[str] = None):
             raise HTTPException(422, "`since` must be an ISO-8601 date or datetime, e.g. 2026-11-01")
     db = get_container(request).pdb.for_tenant(tenant_id)
     totals: dict[str, float] = {}
+    tokens = {"input": 0, "output": 0, "cached": 0, "reasoning": 0}
+    by_model: dict[str, dict] = {}
     page = 1000
     for start in range(0, page * 500, page):                    # pages through up to 500k usage rows
-        b = db.table("usage_events").select("kind, quantity")      # oldest first: rows written while paging land at the end, not mid-page
+        b = db.table("usage_events").select("kind, quantity, metadata")      # oldest first: rows written while paging land at the end, not mid-page
         rows = (await (b.gte("created_at", since) if since else b).order("created_at").range(start, start + page - 1).execute()).data or []
         for r in rows:
             totals[r["kind"]] = totals.get(r["kind"], 0) + float(r["quantity"])
+            if r["kind"] == "llm_call":                         # tokens per model (audit HZ-017): what an AI bill is computed from
+                md = r.get("metadata") or {}
+                m = by_model.setdefault(f"{md.get('provider') or '?'}:{md.get('model') or 'unknown'}", {"calls": 0, **{k: 0 for k in tokens}})
+                m["calls"] += 1
+                for k in tokens:
+                    try:
+                        n = int(md.get(f"{k}_tokens") or 0)
+                    except (TypeError, ValueError):
+                        n = 0
+                    m[k] += n
+                    tokens[k] += n
         if len(rows) < page:
             break
 
@@ -287,5 +301,7 @@ async def usage(tenant_id: str, request: Request, since: Optional[str] = None):
             b = b.eq(k, v)
         return int((await (b.gte("created_at", since) if since else b).limit(1).execute()).count or 0)
     return {"since": since, "metered": totals,
+            "llm_tokens": {**tokens, "by_model": by_model,
+                           "note": "Token counts are what each provider reported. Calls recorded before token tracking was added count as 0 tokens."},
             "messages_in": await n_messages(direction="inbound"),
             "messages_out_bot": await n_messages(direction="outbound", sender_type="bot")}

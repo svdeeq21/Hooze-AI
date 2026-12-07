@@ -69,15 +69,18 @@ def test_every_alert_rule_has_advice_and_the_event_names_exist_in_the_code():
 
 
 # ── de-duplication and thresholds ─────────────────────────────────────
-async def test_a_flapping_fault_sends_one_alert_per_window_and_says_how_many_were_held_back(re_world):
+async def test_a_flapping_fault_sends_one_alert_then_a_reminder_an_hour_later_saying_how_many_were_held_back(re_world):
     w, rec = re_world, Rec()
     wire(w, rec)
     for _ in range(5):
         await w.events.error("INBOUND_FAILED", tenant_id=w.tid, error="x")
-    assert len(rec.sent) == 1
-    w.clock.advance(seconds=601)                                       # past the 10-minute window
+    assert len(rec.sent) == 1 and "next reminder in about 1 h" in rec.sent[0][1]
+    w.clock.advance(seconds=601)                                       # past the old 10-minute window: still the same problem, no new message
     await w.events.error("INBOUND_FAILED", tenant_id=w.tid, error="x")
-    assert len(rec.sent) == 2 and "4 similar alert(s) held back" in rec.sent[1][1]
+    assert len(rec.sent) == 1
+    w.clock.advance(seconds=3000)                                      # an hour after the first alert
+    await w.events.error("INBOUND_FAILED", tenant_id=w.tid, error="x")
+    assert len(rec.sent) == 2 and "5 similar alert(s) held back" in rec.sent[1][1] and "Still happening: first seen 1 h ago" in rec.sent[1][1]
 
 
 async def test_different_clients_and_different_problems_are_not_suppressed_by_each_other(re_world, food_world):
@@ -231,3 +234,67 @@ async def test_an_unexpected_failure_while_composing_an_alert_is_contained(re_wo
         def __str__(self): raise ValueError("cannot render")
     rule = RULES[0]
     assert await m._deliver(rule, {"event": rule.id, "tenant_id": w.tid, "metadata": {"error": Evil()}}, 0) == []
+
+
+# ── back-off and recovery (audit HZ-033) ──────────────────────────────
+async def test_a_number_down_all_day_alerts_at_most_four_times_a_day_then_says_when_it_is_back(re_world):
+    w, rec = re_world, Rec()
+    wire(w, rec, dedupe_window_s=1800)                                 # production setting: 30 minutes
+    ch = "11111111-2222-3333-4444-555555555555"
+    for _ in range(48 * 2):                                            # two days of the monitor re-reporting every 30 minutes
+        await w.events.error("CHANNEL_DISCONNECTED", tenant_id=w.tid, channel_id=ch, state="close")
+        w.clock.advance(minutes=30)
+    times = [b.splitlines()[-1] for _, b in rec.sent]
+    assert len(rec.sent) == 4, times                                   # was 96: now first, +1 h, +6 h, then once a day
+    first_day = rec.sent[:3]
+    assert "Still happening" not in first_day[0][1] and "next reminder in about 1 h" in first_day[0][1]
+    assert "reminder 1" in first_day[1][1] and "next reminder in about 6 h" in first_day[1][1]
+    assert "reminder 3" in rec.sent[3][1] and "next reminder in about 24 h" in rec.sent[3][1]
+    assert "You'll get a message when it is fixed" in rec.sent[0][1]
+    await w.events.info("CHANNEL_RECOVERED", tenant_id=w.tid, channel_id=ch)
+    title, body = rec.sent[-1]
+    assert title.startswith("Resolved:") and "connected again" in body and "Client: Praise Dynasty" in body and "4 alert(s)" in body and "2 days" in body
+    w.clock.advance(minutes=5)                                         # it drops again: a NEW incident, alerted at once
+    await w.events.error("CHANNEL_DISCONNECTED", tenant_id=w.tid, channel_id=ch, state="close")
+    assert len(rec.sent) == 6 and "Still happening" not in rec.sent[-1][1]
+
+
+async def test_a_recovery_with_no_alert_sent_says_nothing_and_other_numbers_are_separate(re_world):
+    w, rec = re_world, Rec()
+    wire(w, rec)
+    await w.events.info("CHANNEL_RECOVERED", tenant_id=w.tid, channel_id="a")
+    assert rec.sent == []
+    await w.events.error("CHANNEL_DISCONNECTED", tenant_id=w.tid, channel_id="a")
+    await w.events.error("CHANNEL_DISCONNECTED", tenant_id=w.tid, channel_id="b")
+    await w.events.info("CHANNEL_RECOVERED", tenant_id=w.tid, channel_id="b")
+    assert [t for t, _ in rec.sent] == ["A WhatsApp number is disconnected"] * 2 + ["Resolved: A WhatsApp number is disconnected"]
+    await w.events.error("CHANNEL_DISCONNECTED", tenant_id=w.tid, channel_id="a")     # "a" is still the same open problem
+    assert len(rec.sent) == 3
+
+
+async def test_payment_problems_never_back_off(re_world):
+    w, rec = re_world, Rec()
+    wire(w, rec)
+    for ref in ("ref-1", "ref-2", "ref-3"):
+        await w.events.error("PAYMENT_AMOUNT_MISMATCH", tenant_id=w.tid, reference=ref)
+        w.clock.advance(minutes=6)                                     # each outside the 5-minute window: each one alerts
+    assert len(rec.sent) == 3 and all("next reminder" not in b for _, b in rec.sent) and "ref-3" in rec.sent[2][1]
+
+
+async def test_a_problem_that_went_quiet_for_hours_is_new_when_it_returns(re_world):
+    w, rec = re_world, Rec()
+    wire(w, rec)
+    await w.events.error("TICK_FAILED", tenant_id=w.tid)
+    await w.events.error("TICK_FAILED", tenant_id=w.tid)               # held
+    w.clock.advance(hours=7)                                           # nothing for 7 hours: that incident is over
+    await w.events.error("TICK_FAILED", tenant_id=w.tid)
+    assert len(rec.sent) == 2 and "Still happening" not in rec.sent[1][1] and "1 similar alert(s) held back" in rec.sent[1][1]
+
+
+def test_recovery_events_exist_in_the_code():
+    import pathlib, re
+    code = "\n".join(p.read_text(encoding="utf-8") for p in pathlib.Path("hooze").rglob("*.py") if p.name != "alerts.py")
+    emitted = set(re.findall(r'(?:warn|error|info)\(\s*f?"([A-Z_]+)', code))
+    for r in RULES:
+        assert r.recovers <= emitted, f"rule {r.id} waits for {r.recovers - emitted}, which nothing emits"
+        assert not r.recovers or r.fixed

@@ -97,6 +97,26 @@ async def test_test_chat_runs_the_real_pipeline_and_never_touches_whatsapp(re_wo
     assert contact["phone"].startswith("000") and contact["display_name"] == "Test customer"
 
 
+async def test_test_chats_never_become_leads_or_alert_the_team_and_stay_out_of_the_numbers():
+    """Audit HZ-029: the dashboard test chat and prospects' demo links are not the agency's customers."""
+    from tests.portal_world import lagos_config, seed_portal
+    w = await make_world(lagos_config(), tenant_name="lagos-homes")
+    await seed_portal(w)
+    w.llm.say("Let me check what we have.")
+    async with client(container(w)) as http:
+        r = await http.post(f"/v1/tenants/{w.tid}/test-chat", json={"session": SESSION, "text": "I want to rent a 3 bed in Lekki, budget 5m"}, headers=P)
+        assert r.status_code == 200 and r.json()["status"] == "replied"
+        assert w.db.rows("leads") == [] and w.db.rows("notifications") == []
+        w.llm.say("Let me check what we have.")
+        await w.send("I want to rent a 3 bed in Lekki, budget 5m")                              # a real WhatsApp customer
+        assert len(w.db.rows("leads")) == 1 and w.db.rows("leads")[0]["source"] == "whatsapp"
+        stats = (await http.get(f"/v1/tenants/{w.tid}/stats", headers=P)).json()
+        clients = (await http.get("/v1/platform/tenants", headers=P)).json()
+    assert sum(stats["conversations"].values()) == 1 and stats["messages_24h"]["inbound"] == 1
+    me = next(t for t in clients["tenants"] if t["id"] == w.tid)
+    assert me["conversations"] == 1 and len(w.db.rows("conversations")) == 2           # two chats exist; only the real one is counted
+
+
 async def test_test_chat_ignores_assist_and_after_hours_so_you_see_the_real_answer():
     w = await make_world(_mode(realestate_config(), "assist"))
     w.llm.say("Hello from the assistant")

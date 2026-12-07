@@ -8,6 +8,7 @@ import { cx } from "../lib/util";
 import { clearPortalSession, portal } from "./api";
 import { ROLE_LABEL, nouns, useMe } from "./common";
 import { Icon, type IconName } from "./icons";
+import { WhatsAppBanner } from "./WhatsAppConnection";
 
 export type PortalPath = "/portal" | "/portal/properties" | "/portal/leads" | "/portal/conversations" | "/portal/inspections" | "/portal/agents" | "/portal/availability" | "/portal/notifications" | "/portal/settings";
 export interface NavItem { to: PortalPath; label: string; short?: string; icon: IconName; tour?: string; badge?: number; primary?: boolean }
@@ -110,7 +111,7 @@ export default function PortalShell({ children }: { children: ReactNode }) {
             <Icon name="bell" />{!!unread && <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber" aria-hidden="true" />}
           </Link>
         </header>
-        <main className="min-w-0 flex-1 overflow-y-auto px-4 pb-28 pt-5 md:px-8 md:pb-10 md:pt-8"><div className="mx-auto max-w-6xl">{children}</div></main>
+        <main className="min-w-0 flex-1 overflow-y-auto px-4 pb-28 pt-5 md:px-8 md:pb-10 md:pt-8"><div className="mx-auto max-w-6xl"><WhatsAppBanner />{children}</div></main>
 
         {/* phone bottom navigation */}
         <nav aria-label="Portal" className="pb-safe fixed inset-x-0 bottom-0 z-40 border-t border-line bg-panel/95 backdrop-blur md:hidden">

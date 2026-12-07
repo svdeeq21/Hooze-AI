@@ -60,7 +60,10 @@ def stage_rank(s: str) -> int:
 
 
 async def lead_for_contact(db, contact_id: str) -> Optional[dict]:
-    return first(await db.table("leads").select("*").eq("contact_id", contact_id).limit(1).execute())
+    """The customer's OPEN lead, else their latest one. A customer can have several over time: a deal won last year stays won, and the
+    new enquiry is a new lead (migrations/0012 allows one OPEN lead per customer instead of one lead ever)."""
+    rows = (await db.table("leads").select("*").eq("contact_id", contact_id).order("created_at", desc=True).limit(20).execute()).data or []
+    return next((r for r in rows if r.get("stage") not in CLOSED), rows[0] if rows else None)
 
 
 async def lead_event(db, lead_id: str, kind: str, *, actor_type: str = "system", actor_id: Optional[str] = None, data: Optional[dict] = None) -> None:

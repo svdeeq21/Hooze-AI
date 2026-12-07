@@ -20,7 +20,9 @@ export default function Notifications() {
   const open = (n: Notification) => {
     if (!n.read) read.mutate(n.id);
     const lead = n.link?.match(/^\/leads\/([0-9a-f-]{8,})$/i);
+    const chat = n.link?.match(/^\/conversations\?c=([0-9a-f-]{8,})$/i);
     if (lead) nav({ to: "/portal/leads/$leadId", params: { leadId: lead[1] } });
+    else if (chat) nav({ to: "/portal/conversations", search: { c: chat[1] } });
     else if (n.link && KNOWN[n.link]) nav({ to: KNOWN[n.link] });
   };
 

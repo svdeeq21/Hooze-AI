@@ -8,8 +8,8 @@ Changed: keys are namespaced by the caller with the tenant id, so one tenant's
 lock/cache can never collide with another's.
 """
 from __future__ import annotations
-import asyncio, time, uuid
-from typing import Optional
+import asyncio, random, time, uuid
+from typing import Any, Optional
 import httpx
 
 from hooze.settings import get_settings
@@ -23,12 +23,46 @@ def _redis_cfg() -> tuple[str, str] | None:
     return (s.upstash_redis_rest_url.rstrip("/"), s.upstash_redis_rest_token) if s.upstash_redis_rest_url and s.upstash_redis_rest_token else None
 
 
+# One HTTPS client for every Redis command (audit HZ-031: a new client per command meant a new TLS handshake each time, and a
+# contended lock wait polled up to 133 times). A client belongs to the event loop that made it, so a new loop gets a new one.
+_http: Optional[httpx.AsyncClient] = None
+_http_loop: Any = None
+_transport: Optional[httpx.AsyncBaseTransport] = None   # tests plug a fake in here
+_now = time.monotonic
+_sleep = asyncio.sleep
+POLL_FIRST_S, POLL_MAX_S = 0.15, 1.0                    # contended lock wait: 150 ms, growing to 1 s, with jitter
+
+
+def _client() -> httpx.AsyncClient:
+    global _http, _http_loop
+    loop = asyncio.get_running_loop()
+    if _http is None or _http.is_closed or _http_loop is not loop:
+        _http, _http_loop = httpx.AsyncClient(timeout=5.0, transport=_transport, limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)), loop
+    return _http
+
+
+async def close_redis() -> None:
+    """On shutdown: close the shared client's connections."""
+    global _http
+    c, _http = _http, None
+    if c is not None:
+        try:
+            await c.aclose()
+        except Exception:
+            pass
+
+
 async def _redis(*args):
     cfg = _redis_cfg()
-    async with httpx.AsyncClient(timeout=5.0) as c:
-        r = await c.post(cfg[0], headers={"Authorization": f"Bearer {cfg[1]}"}, json=list(args))
-        r.raise_for_status()
-        return r.json().get("result")
+    r = await _client().post(cfg[0], headers={"Authorization": f"Bearer {cfg[1]}"}, json=list(args))
+    r.raise_for_status()
+    return r.json().get("result")
+
+
+def _next_wait(prev: float) -> float:
+    """The next pause while someone else holds the lock: grows by ~1.6x up to 1 s, jittered so waiters don't poll in step."""
+    base = min(POLL_MAX_S, max(POLL_FIRST_S, prev * 1.6))
+    return base * random.uniform(0.75, 1.0)
 
 
 class distributed_lock:
@@ -47,15 +81,16 @@ class distributed_lock:
                 self._release_entry()
                 raise
             return self
-        deadline = time.monotonic() + self.max_wait
-        while time.monotonic() < deadline:
+        deadline, wait = _now() + self.max_wait, 0.0
+        while _now() < deadline:
             try:
                 if await _redis("SET", self.key, self.token, "NX", "PX", str(self.ttl_ms)) == "OK":
                     self._via_redis = True
                     return self
             except Exception:
                 return self  # fail open
-            await asyncio.sleep(0.15)
+            wait = _next_wait(wait)
+            await _sleep(min(wait, max(0.0, deadline - _now())))
         return self  # timeout: proceed; DB constraints backstop
 
     def _release_entry(self) -> None:

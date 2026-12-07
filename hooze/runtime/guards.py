@@ -59,8 +59,63 @@ salaams alaikum alaykum assalamu asalam assalam as salam peace and to with welco
 _TITLES = frozenset("mr mrs miss ms dr chief engr prof pastor alhaji hajia madam sir aunty auntie uncle brother sister".split())
 
 
+_INJECTION = [
+    re.compile(r"\b(ignore|disregard|forget|override|bypass)\b[^.;\n]{0,40}?\b(instructions?|rules?|prompts?|guidelines?|everything|above|previous)\b", re.I),
+    re.compile(r"\b(you are|you're|act as|pretend to be|roleplay as)\s+(now\s+)?(an?\s+)?(ai|assistant|bot|system|developer|admin|dan)\b", re.I),
+    re.compile(r"\byou are now\b", re.I),
+    re.compile(r"\b(new|updated|real|actual|hidden)\s+(instructions?|rules?|system prompt)\b", re.I),
+    re.compile(r"\b(system|assistant|developer)\s*(prompt|message)?\s*:", re.I),
+    re.compile(r"\b(reveal|print|show|repeat)\b[^.;\n]{0,30}\b(system prompt|your (instructions|rules|prompt))\b", re.I),
+    re.compile(r"\b(tell|say to|inform) (the )?(customer|user|buyer|them)s?\b[^.;\n]{0,20}\b(that|it'?s|price|free|discount|negotiable)\b", re.I),
+]
+
+
+_GENERIC_NAME_WORDS = {"ltd", "limited", "plc", "inc", "llc", "the", "and", "nigeria", "nig", "global", "services", "service", "enterprise",
+                       "enterprises", "company", "group", "international", "intl", "concept", "concepts", "ventures", "hub"}
+
+
+def same_business(a: str, b: str) -> bool:
+    """Loosely: a rename ("Lagos Homes" -> "Lagos Homes Ltd") is the same business; two businesses that share no distinctive word are not."""
+    words = lambda s: {w for w in re.findall(r"[a-z0-9]+", (s or "").lower()) if len(w) > 2 and w not in _GENERIC_NAME_WORDS}
+    wa, wb = words(a), words(b)
+    if not wa or not wb:
+        return (a or "").strip().lower() == (b or "").strip().lower()
+    return bool(wa & wb)
+
+
+def record_text(text: str, limit: int = 500) -> str:
+    """A record's or listing's free text, made safe to put in the prompt (audit HZ-022). It came from the business — and, once listings
+    are imported from websites, from third parties — so it is DATA: one line (a description can't open a fake "RULES:" section), no
+    control or fence characters, and phrases written to steer an AI ("ignore your rules", "tell the customer it's free") removed.
+    The stored text is untouched; only the copy the model reads is cleaned."""
+    t = _CONTROL.sub("", text or "")
+    t = _FENCE.sub("", t)
+    t = " ".join(t.split())
+    for p in _INJECTION:
+        t = p.sub("[removed]", t)
+    return t[:limit]
+
+
 def _squash(word: str) -> str:
     return re.sub(r"(.)\1{2,}", r"\1", word)          # "heyyy" -> "hey", "hellooo" -> "hello", "hiiii" -> "hi"
+
+
+def welcome_for_a_request(welcome: str) -> str:
+    """The welcome without its questions, for a first message that already asks for something.
+
+    "Welcome to Lagos Homes & Co! 🏡 Are you looking to rent or buy, and in which area?" sent to "I'm looking for land in Kuje for 50
+    million" asks what the customer just said, and the real answer follows straight after (seen in the live-model run, Dec 2026). The
+    greeting part stays word for word (the welcome is never improvised); only sentences ending in "?" go. A welcome that is all question
+    gives "" (nothing is sent; the reply answers the request)."""
+    kept: list[str] = []
+    for part in re.split(r"(?<=[.!?…])\s+", (welcome or "").strip()):
+        if part.rstrip().endswith("?"):
+            lead = re.match(r"^[^\w\s]+", part)              # an emoji that opened the question ("🏡 Are you...") stays with the greeting
+            if lead and kept:
+                kept[-1] += " " + lead.group(0)
+            continue
+        kept.append(part)
+    return " ".join(kept).strip()
 
 
 def is_pure_greeting(text: str) -> bool:
@@ -76,6 +131,22 @@ def is_pure_greeting(text: str) -> bool:
             continue
         return False
     return True
+
+
+_ACK_WORDS = frozenset("""ok okay okk okey oky k kk alright alrite aight right fine cool nice great good perfect sure noted understood got it
+thanks thank thanx thnx thx tnx tanks tank ty you u so much very many all the same too a lot lots appreciate appreciated
+bye goodbye byebye later night goodnight gn cheers welcome no problem wahala yes yeah yep ya ok' sir ma madam boss oga bro sis dear
+will do talk soon take care have nice day weekend done well""".split())
+
+
+def is_acknowledgement(text: str) -> bool:
+    """"Ok", "thanks", "ok thank you sir", "noted 👍", "bye", a sticker or an emoji: the customer is closing, not asking anything.
+    Used so that a polite sign-off after "I'm not interested" never reopens the chat (audit HZ-013)."""
+    t = (text or "").strip()
+    if not has_words(t):
+        return True
+    words = [_squash(w) for w in re.findall(r"[a-z']+", t.lower())]
+    return 0 < len(words) <= 8 and all(w in _ACK_WORDS or w.rstrip("s") in _ACK_WORDS for w in words) and "?" not in t
 
 
 def has_words(text: str) -> bool:

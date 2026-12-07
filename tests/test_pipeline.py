@@ -24,7 +24,7 @@ async def test_hallucinated_tool_and_bad_args_are_logged_noops_never_writes(re_w
     assert out.status == "replied"
     assert "LLM_UNKNOWN_TOOL" in w.sink.names() and "LLM_BAD_TOOL_ARGS" in w.sink.names()
     attrs = w.db.rows("contacts")[0]["attributes"]
-    assert not attrs.get("slots") and set(attrs) <= {"qual_progress"}          # no customer data written (only the stall-tracking marker may exist)
+    assert not attrs.get("slots") and set(attrs) <= {"qual_progress", "business"}   # no customer data written (only the stall-tracking and business markers)
 
 
 @pytest.mark.parametrize("bad", ['```json\n{"a": 1}\n```', '{"actions": [], "reply": "x"', '[{"function": "record_slots"}]', '{"function": "record_slots", "slots": {}}'])
@@ -100,6 +100,23 @@ async def test_first_contact_welcome_is_deterministic_and_sent_once():
     w.llm.say("Noted.")
     await w.send("something in Jabi")
     assert w.replies().count("Welcome to Praise Dynasty! 🏡") == 1
+
+
+async def test_a_first_message_that_asks_for_something_gets_the_welcome_without_its_questions():
+    bc = realestate_config(); bc.communication.greeting = "Welcome to Praise Dynasty! 🏡 Are you looking to rent or buy, and in which area?"
+    w = await make_world(bc)
+    w.llm.say("We don't have land in Kuje at ₦50m; plots there start at ₦75m.")
+    await w.send("Good evening. I'm looking for land in Kuje for 50 million", "2348000000010")
+    assert w.replies("2348000000010") == ["Welcome to Praise Dynasty! 🏡", "We don't have land in Kuje at ₦50m; plots there start at ₦75m."]
+    await w.send("Good evening", "2348000000011")                  # a plain hello still gets the whole welcome, questions and all
+    assert w.replies("2348000000011") == ["Welcome to Praise Dynasty! 🏡 Are you looking to rent or buy, and in which area?"]
+
+
+def test_the_welcome_keeps_its_words_and_loses_only_its_questions():
+    from hooze.runtime.guards import welcome_for_a_request as f
+    assert f("Hello! Welcome to X.\nWhat are you looking for today?") == "Hello! Welcome to X."
+    assert f("Hi, I'm Ada from X. Reply MENU to see our list.") == "Hi, I'm Ada from X. Reply MENU to see our list."
+    assert f("What can I get you today?") == ""
 
 
 async def test_rate_limit_stops_runaway_replies():

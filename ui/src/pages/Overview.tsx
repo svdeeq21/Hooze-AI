@@ -4,12 +4,13 @@ import { api } from "../lib/api";
 import { ago, errMsg } from "../lib/util";
 import { Badge, Button, Card, Empty, ErrorBox, Loading, PageHeader, Stat, StatusBadge, useToast } from "../components/ui";
 import QueueAndAlerts from "./QueueAndAlerts";
+import { live } from "../lib/poll";
 
 export default function Overview() {
   const toast = useToast();
   const qc = useQueryClient();
-  const ov = useQuery({ queryKey: ["overview"], queryFn: api.overview, refetchInterval: 15000 });
-  const tenants = useQuery({ queryKey: ["tenants"], queryFn: api.tenants, refetchInterval: 15000 });
+  const ov = useQuery({ queryKey: ["overview"], queryFn: api.overview, ...live(15000) });
+  const tenants = useQuery({ queryKey: ["tenants"], queryFn: api.tenants, ...live(15000) });
   const tick = useMutation({
     mutationFn: api.tick,
     onSuccess: (r) => { toast("ok", r.status === "already_running" ? "A sweep is already running." : `Follow-up sweep finished for ${r.tenants} client(s).`); qc.invalidateQueries(); },

@@ -37,10 +37,18 @@ async def test_nothing_relevant_tells_the_model_not_to_invent(re_world):
 
 
 async def test_embedding_outage_degrades_safely(re_world):
+    # audit HZ-020: the smart search being down no longer means "no records": the customer's own words are looked up instead, and the
+    # prompt says these were found by keyword. Words that match nothing still give "lookup unavailable" (nothing invented).
     w = re_world
     w.llm.embed_fail = True
     out = await w.send("tell me about Jabi")
-    assert out.status == "replied" and "lookup unavailable" in w.llm.calls[0]["system"] and "KNOWLEDGE_LOOKUP_FAILED" in w.sink.names()
+    system = w.llm.calls[0]["system"]
+    assert out.status == "replied" and "found by KEYWORD" in system and re.search(r"\[K1\] Jabi Lakeside Flat", system)
+    assert {"KNOWLEDGE_LOOKUP_FAILED", "KNOWLEDGE_KEYWORD_FALLBACK"} <= set(w.sink.names())
+    fresh = await make_world(realestate_config())                       # a new chat (earlier messages also count as search words)
+    fresh.llm.embed_fail = True
+    out = await fresh.send("quantum chromodynamics zzz")
+    assert out.status == "replied" and "lookup unavailable" in fresh.llm.calls[-1]["system"]
 
 
 async def test_share_item_renders_the_card_from_the_verified_record_and_sends_media(re_world):

@@ -22,7 +22,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from hooze.capabilities.base import Capability, register
-from hooze.kernel.db import first
+from hooze.kernel.db import fetch_all, first
 from hooze.settings import get_settings
 
 OPT_OUT = [r"\bstop (messaging|contacting|texting)\b", r"\bdon'?t (message|contact|text) me\b", r"\bremove me\b", r"\bunsubscribe\b", r"\bleave me alone\b"]
@@ -41,6 +41,15 @@ class NudgesCapability(Capability):
         if row:
             return row
         return (await self.ctx.db.table("nudge_state").insert({"conversation_id": conv_id, "status": "ACTIVE", "step": 0}).execute()).data[0]
+
+    async def _by(self, table: str, col: str, ids: list) -> dict:
+        """Rows keyed by `col`, fetched 200 ids at a time (the sweep used to run one query per conversation, twice)."""
+        out: dict = {}
+        ids = list(dict.fromkeys(i for i in ids if i))
+        for i in range(0, len(ids), 200):
+            for r in (await self.ctx.db.table(table).select("*").in_(col, ids[i:i + 200]).execute()).data or []:
+                out.setdefault(r[col], r)
+        return out
 
     async def on_inbound(self, turn) -> None:
         """Runs BEFORE any AI work: a nudge already in flight this cycle must not double-send after the customer replies."""
@@ -71,15 +80,20 @@ class NudgesCapability(Capability):
         eligible = {st.name: st for st in pb.states if st.idle_after_hours and not st.terminal}
         if not eligible:
             return {"status": "no_eligible_states", **summary}
-        convs = (await self.ctx.db.table("conversations").select("*").in_("state", list(eligible)).eq("status", "active").execute()).data or []
-        for conv in convs:
+        # Audit HZ-018: only conversations idle long enough for the quickest stage are read, every page of them (a plain select stops at
+        # 1,000 rows), and their contacts and follow-up state are read in batches instead of two queries per conversation.
+        cutoff = (now - timedelta(hours=min(st.idle_after_hours for st in eligible.values()))).isoformat()
+        convs = await fetch_all(lambda: self.ctx.db.table("conversations").select("*").in_("state", list(eligible)).eq("status", "active")
+                                .lt("last_inbound_at", cutoff).order("id"))
+        due = [c for c in convs if c.get("last_inbound_at")
+               and now - datetime.fromisoformat(c["last_inbound_at"]) >= timedelta(hours=eligible[c["state"]].idle_after_hours)]
+        contacts = await self._by("contacts", "id", [c["contact_id"] for c in due])
+        states = await self._by("nudge_state", "conversation_id", [c["id"] for c in due])
+        for conv in due:
             st = eligible[conv["state"]]
-            last_in = conv.get("last_inbound_at")
-            if not last_in or now - datetime.fromisoformat(last_in) < timedelta(hours=st.idle_after_hours):
-                continue
             summary["evaluated"] += 1
-            contact = first(await self.ctx.db.table("contacts").select("*").eq("id", conv["contact_id"]).limit(1).execute())
-            ns = await self._state(conv["id"])
+            contact = contacts.get(conv["contact_id"])
+            ns = states.get(conv["id"]) or await self._state(conv["id"])
             skip = (not contact or contact.get("ai_paused") or contact.get("opted_out") or ns["status"] in ("OPTED_OUT", "LOST", "EXHAUSTED")
                     or not self._in_window(now)
                     or (ns.get("last_nudge_at") and now - datetime.fromisoformat(ns["last_nudge_at"]) < timedelta(hours=st.idle_after_hours)))

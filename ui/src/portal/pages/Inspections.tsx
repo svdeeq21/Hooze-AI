@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, getRouteApi } from "@tanstack/react-router";
 import { Badge, Button, ErrorBox, Field, Input, Loading, Modal, Select, Textarea, Toggle, useToast } from "../../components/ui";
+import { cx } from "../../lib/util";
 import { errMsg } from "../../lib/util";
 import { portal, type Inspection } from "../api";
 import { Segmented, cap, fmtDate, fmtDay, fmtTime, nouns, useMe, words, zonedIso, zonedParts } from "../common";
 import { Icon } from "../icons";
+import { live } from "../../lib/poll";
 
 const route = getRouteApi("/portal/inspections");
 type View = "pending" | "upcoming" | "past" | "cancelled";
@@ -17,9 +19,10 @@ export default function Inspections() {
   const s = route.useSearch();
   const nav = route.useNavigate();
   const view = (["pending", "upcoming", "past", "cancelled"].includes(s.view ?? "") ? s.view : "pending") as View;
+  const mode = s.mode === "calendar" ? "calendar" : "list";
   const [mine, setMine] = useState(me.user.role === "agent");
-  const q = useQuery({ queryKey: ["portal", "inspections", view, mine], queryFn: () => portal.inspections(view, mine), refetchInterval: 20_000 });
-  const pending = useQuery({ queryKey: ["portal", "inspections", "pending", false], queryFn: () => portal.inspections("pending"), refetchInterval: 20_000 });
+  const q = useQuery({ queryKey: ["portal", "inspections", view, mine], queryFn: () => portal.inspections(view, mine), enabled: mode === "list", ...live(20_000) });
+  const pending = useQuery({ queryKey: ["portal", "inspections", "pending", false], queryFn: () => portal.inspections("pending"), ...live(20_000) });
   const [scheduling, setScheduling] = useState<{ row: Inspection; reschedule: boolean } | null>(null);
   const [closing, setClosing] = useState<{ row: Inspection; action: "decline" | "cancel" } | null>(null);
 
@@ -28,11 +31,18 @@ export default function Inspections() {
     <>
       <div className="mb-5"><h1 className="font-display text-2xl font-bold">{n.bookings}</h1><p className="mt-1 text-sm text-muted">Requests from customers, waiting for a date and an agent. Confirming tells the customer on WhatsApp; double bookings are refused.</p></div>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <Segmented label={`${n.bookings} view`} value={view} onChange={(v) => nav({ search: { view: v } })}
-          options={[{ id: "pending", label: "Requests", badge: pending.data?.total }, { id: "upcoming", label: "Upcoming" }, { id: "past", label: "Past" }, { id: "cancelled", label: "Cancelled" }]} />
+        <div className="flex flex-wrap items-center gap-3">
+          <Segmented label="Show as" value={mode} onChange={(m) => nav({ search: (x) => ({ ...x, mode: m === "calendar" ? m : undefined }) })}
+            options={[{ id: "list", label: "List" }, { id: "calendar", label: "Calendar" }]} />
+          {mode === "list" && <Segmented label={`${n.bookings} view`} value={view} onChange={(v) => nav({ search: (x) => ({ ...x, view: v }) })}
+            options={[{ id: "pending", label: "Requests", badge: pending.data?.total }, { id: "upcoming", label: "Upcoming" }, { id: "past", label: "Past" }, { id: "cancelled", label: "Cancelled" }]} />}
+        </div>
         <Toggle checked={mine} onChange={setMine} label="Only mine" />
       </div>
-      {q.isLoading ? <Loading /> : q.error ? <ErrorBox error={q.error} retry={() => q.refetch()} /> : q.data!.items.length === 0 ? (
+      {mode === "calendar" ? (
+        <Calendar mine={mine} month={s.month} onMonth={(m) => nav({ search: (x) => ({ ...x, month: m }), replace: true })}
+          onSchedule={(row, reschedule) => setScheduling({ row, reschedule })} onClose={(row, action) => setClosing({ row, action })} />
+      ) : q.isLoading ? <Loading /> : q.error ? <ErrorBox error={q.error} retry={() => q.refetch()} /> : q.data!.items.length === 0 ? (
         <div className="rounded-xl border border-dashed border-line px-6 py-12 text-center text-sm text-muted">
           {{ pending: `No ${n.booking} requests waiting.`, upcoming: `No upcoming ${n.bookings.toLowerCase()}.`, past: `No past ${n.bookings.toLowerCase()}.`, cancelled: "Nothing cancelled or declined." }[view]}
         </div>
@@ -91,6 +101,108 @@ function Card({ r, past, onSchedule, onClose }: { r: Inspection; past: boolean; 
     </li>
   );
 }
+
+// ── calendar ─────────────────────────────────────────────────────────
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/** Plain calendar-date arithmetic (no time zone involved): "2026-12-07" + 3 days. */
+const addDays = (d: string, n: number) => { const [y, m, x] = d.split("-").map(Number); return new Date(Date.UTC(y, m - 1, x + n)).toISOString().slice(0, 10); };
+const weekdayIdx = (d: string) => { const [y, m, x] = d.split("-").map(Number); return (new Date(Date.UTC(y, m - 1, x)).getUTCDay() + 6) % 7; };   // Monday = 0
+const when = (r: Inspection) => r.scheduled_at ?? r.suggested_at ?? null;
+
+/** A month at a glance in the agency's time zone. Confirmed visits show on their date and time; requests still waiting show (dashed)
+ *  on the date the customer suggested, so nobody mistakes one for a confirmed visit. Pick a day to act on its inspections. */
+function Calendar({ mine, month, onMonth, onSchedule, onClose }: {
+  mine: boolean; month?: string; onMonth: (m: string) => void;
+  onSchedule: (row: Inspection, reschedule: boolean) => void; onClose: (row: Inspection, a: "decline" | "cancel") => void;
+}) {
+  const { me } = useMe();
+  const tz = me.branding.timezone;
+  const n = nouns(me.branding);
+  const today = zonedParts(new Date().toISOString(), tz).date;
+  const ym = /^\d{4}-\d{2}$/.test(month ?? "") ? month! : today.slice(0, 7);
+  const first = `${ym}-01`;
+  const gridStart = addDays(first, -weekdayIdx(first));
+  const days = useMemo(() => Array.from({ length: 42 }, (_, i) => addDays(gridStart, i)), [gridStart]);
+  const start = zonedIso(gridStart, "00:00", tz), end = zonedIso(addDays(gridStart, 42), "00:00", tz);
+  const cal = useQuery({ queryKey: ["portal", "inspections", "calendar", start, mine], queryFn: () => portal.inspectionsCalendar(start, end, mine), ...live(30_000) });
+  const byDay = useMemo(() => {
+    const m = new Map<string, Inspection[]>();
+    for (const r of cal.data?.items ?? []) { const d = zonedParts(when(r), tz).date; if (d) m.set(d, [...(m.get(d) ?? []), r]); }
+    return m;
+  }, [cal.data, tz]);
+  const [picked, setPicked] = useState<string | null>(null);
+  const day = picked && picked.slice(0, 7) === ym ? picked : ym === today.slice(0, 7) ? today : null;
+  const shift = (k: number) => { const [y, m] = ym.split("-").map(Number); const d = new Date(Date.UTC(y, m - 1 + k, 1)); onMonth(d.toISOString().slice(0, 7)); setPicked(null); };
+  const title = new Intl.DateTimeFormat("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(`${first}T12:00:00Z`));
+  const longDay = (d: string) => new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`));
+  const now = Date.now();
+  const list = day ? byDay.get(day) ?? [] : [];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-display text-lg font-semibold" aria-live="polite">{title}</h2>
+        <div className="flex gap-2">
+          <Button size="sm" variant="ghost" onClick={() => shift(-1)} aria-label="Previous month">‹</Button>
+          <Button size="sm" onClick={() => { onMonth(today.slice(0, 7)); setPicked(today); }}>Today</Button>
+          <Button size="sm" variant="ghost" onClick={() => shift(1)} aria-label="Next month">›</Button>
+        </div>
+      </div>
+      {cal.error ? <ErrorBox error={cal.error} retry={() => cal.refetch()} /> : (
+        <div className={cx("overflow-hidden rounded-2xl border border-line", cal.isLoading && "opacity-60")}>
+          <div className="grid grid-cols-7 border-b border-line bg-ink/40 text-center text-[11px] uppercase tracking-wider text-muted">{WEEKDAYS.map((d) => <div key={d} className="py-2">{d}</div>)}</div>
+          <div className="grid grid-cols-7">
+            {days.map((d) => {
+              const items = byDay.get(d) ?? [];
+              const out = d.slice(0, 7) !== ym;
+              const waiting = items.filter((r) => r.status === "pending").length;
+              return (
+                <button key={d} type="button" onClick={() => setPicked(d)} aria-pressed={day === d}
+                  aria-label={`${longDay(d)}: ${items.length ? `${items.length} ${items.length === 1 ? n.booking : n.bookings.toLowerCase()}${waiting ? `, ${waiting} waiting for a time` : ""}` : `no ${n.bookings.toLowerCase()}`}`}
+                  className={cx("min-h-[4.5rem] cursor-pointer border-b border-r border-line/70 p-1.5 text-left align-top transition hover:bg-raised/60 sm:min-h-[6.5rem]",
+                    out && "bg-ink/30 text-muted", day === d && "bg-amber/10 outline outline-2 -outline-offset-2 outline-amber")}>
+                  <span className={cx("inline-grid h-6 min-w-6 place-items-center rounded-full px-1 text-xs", d === today && "bg-amber font-semibold text-on-amber")}>{Number(d.slice(8))}</span>
+                  {items.length > 0 && (
+                    <>
+                      <span className="mt-1 flex flex-wrap gap-1 sm:hidden">{items.slice(0, 4).map((r) => <span key={r.id} className={cx("h-1.5 w-1.5 rounded-full", r.status === "pending" ? "bg-amber/60" : TONE_DOT[r.status] ?? "bg-muted")} />)}</span>
+                      <ul className="mt-1 hidden space-y-0.5 sm:block">
+                        {items.slice(0, 3).map((r) => (
+                          <li key={r.id} className={cx("truncate rounded px-1 py-0.5 text-[11px]", r.status === "pending" ? "border border-dashed border-amber/60 text-amber" : TONE_CHIP[r.status] ?? "bg-raised")}>
+                            {r.status === "pending" ? "Asked · " : `${fmtTime(r.scheduled_at, tz)} · `}{r.listing?.title || r.subject || cap(n.booking)}
+                          </li>
+                        ))}
+                        {items.length > 3 && <li className="px-1 text-[11px] text-muted">+{items.length - 3} more</li>}
+                      </ul>
+                    </>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {cal.data?.truncated && <p role="note" className="text-xs text-amber">This month has more {n.bookings.toLowerCase()} than the calendar shows at once. Use the list (or "Only mine") to see them all.</p>}
+      <p className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
+        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-ok" />Confirmed or done</span>
+        <span><span className="mr-1 inline-block h-2 w-2 rounded-full border border-dashed border-amber" />Requested, no time yet (on the day the customer asked for)</span>
+        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-bad" />No-show</span>
+        <span>Times in {tz.replace("_", " ")}</span>
+      </p>
+      {day && (
+        <section aria-label={`${n.bookings} on ${longDay(day)}`}>
+          <h3 className="mb-2 text-sm font-medium">{longDay(day)}</h3>
+          {list.length === 0 ? <p className="rounded-xl border border-dashed border-line px-4 py-6 text-center text-sm text-muted">Nothing on this day.</p> : (
+            <ul className="grid gap-3 lg:grid-cols-2">
+              {list.map((r) => <Card key={r.id} r={r} past={!!r.scheduled_at && new Date(r.scheduled_at).getTime() < now} onSchedule={(re) => onSchedule(r, re)} onClose={(a) => onClose(r, a)} />)}
+            </ul>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+const TONE_DOT: Record<string, string> = { confirmed: "bg-ok", completed: "bg-ok/60", no_show: "bg-bad" };
+const TONE_CHIP: Record<string, string> = { confirmed: "bg-ok/15 text-ok", completed: "bg-raised text-muted line-through decoration-muted/40", no_show: "bg-bad/15 text-bad" };
 
 function ScheduleModal({ row, reschedule, onClose }: { row: Inspection; reschedule: boolean; onClose: () => void }) {
   const { me, can } = useMe();

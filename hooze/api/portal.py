@@ -9,27 +9,37 @@ Separation of duties:
 Every change is written to the audit log with the acting user.
 """
 from __future__ import annotations
-import re, secrets
-from datetime import datetime, timedelta
+import asyncio, re, secrets, uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from hooze.api.deps import get_container, require_platform
 from hooze.capabilities.booking import BookingConflict, BookingNotAllowed
-from hooze.capabilities.handoff import set_ai_paused
-from hooze.capabilities.listings import forget_vocab
+from hooze.capabilities.handoff import DEFAULT_HANDBACK_HOURS, set_ai_paused
+from hooze.capabilities.listings import Inv, forget_vocab
 from hooze.kernel.db import first, is_unique_violation
+from hooze.media.processing import MediaError, process as process_media
+from hooze.media.storage import MediaStorageError
 from hooze.portal import perms
 from hooze.portal.auth import AuthError, PortalAuth, normalize_email, public_user
-from hooze.portal.service import CLOSED, STAGES, audit, lead_event, notify, table_missing
+from hooze.portal.matching import alert_matching_leads
+from hooze.portal.reply_watch import DEFAULT_REPLY_TARGET_MINUTES, MIN_TARGET, target_of
+from hooze.portal.xlsx import MAX_UPLOAD as XLSX_MAX, XlsxError, read_xlsx
+from hooze.portal.service import CLOSED, STAGES, audit, lead_event, lead_for_contact, notify, table_missing
 from hooze.runtime.store import ConversationStore
 from hooze.runtime.tenant_runtime import build_tenant_runtime
 
 router = APIRouter()
 LISTING_STATUSES = ("available", "unavailable", "reserved", "sold", "rented", "archived")
 MIGRATION_HINT = "The agency portal needs database migration 0011 (migrations/0011_agency_portal.sql). Ask Hooze support to apply it."
+MIGRATION_HINT_0012 = "Team documents need database migration 0012 (migrations/0012_returning_customers_and_hardening.sql). Ask Hooze support to apply it."
+
+
+def _http12(e: Exception) -> HTTPException:
+    return HTTPException(503, MIGRATION_HINT_0012) if table_missing(e) else _http(e)
 
 
 class Ctx:
@@ -319,13 +329,34 @@ def _clean_listing(d: dict) -> dict:
         for m in out.get("media") or []:
             url = str((m or {}).get("url") or "").strip()
             if url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost"):
-                media.append({"type": (m.get("type") if m.get("type") in ("image", "video", "document") else "image"), "url": url[:1000]})
+                item = {"type": (m.get("type") if m.get("type") in ("image", "video", "document") else "image"), "url": url[:1000]}
+                src = str(m.get("source_url") or "")
+                if src.startswith("https://"):            # a photo the website feed copied: keep where it came from, so it isn't copied again
+                    item["source_url"] = src[:1000]
+                    if m.get("pending"):
+                        item |= {"pending": True, "tries": int(m.get("tries") or 0)}
+                media.append(item)
         out["media"] = media
     if out.get("url") and not str(out["url"]).startswith(("https://", "http://")):
         raise HTTPException(422, "The link must start with https://")
     if "attributes" in out:
         out["attributes"] = {str(k)[:60]: (v if isinstance(v, (int, float, bool)) or v is None else str(v)[:300]) for k, v in (out.get("attributes") or {}).items()}
     return out
+
+
+def _keep_media_origin(new_media: list, cur_media: Optional[list]) -> list:
+    """An edit form sends photos back as plain links. A photo the website feed copied must keep `source_url` (and a pending one its retry
+    state), or the website's next delivery would see it as new: it would download it again and the listing would show it twice. Website
+    photos that could not be copied have no link at all (they are never shown) and stay on record, so they are not downloaded again either."""
+    by_url = {m.get("url"): m for m in cur_media or [] if isinstance(m, dict) and m.get("url") and m.get("source_url")}
+    out = []
+    for m in new_media:
+        old = by_url.get(m.get("url"))
+        if old and not m.get("source_url"):
+            m = {**m, "source_url": old["source_url"], **({"pending": True, "tries": int(old.get("tries") or 0)} if old.get("pending") else {})}
+        out.append(m)
+    failed = [m for m in cur_media or [] if isinstance(m, dict) and m.get("failed") and not m.get("url") and m.get("source_url")]
+    return (out + failed)[:30]
 
 
 def _listing_view(r: dict, users: Optional[dict] = None) -> dict:
@@ -356,8 +387,22 @@ async def list_listings(ctx: Ctx = Depends(user_ctx), status: Optional[str] = No
     return {"items": [_listing_view(r, users) for r in rows], "total": total, "page": page}
 
 
+# what makes a listing worth checking against open leads again when it changes
+MATCH_FIELDS = {"status", "price_minor", "category", "item_type", "location", "city", "attributes", "features", "title"}
+
+
+async def match_leads_later(c, tid: str, db, background: BackgroundTasks, listing_ids: list[str], source: str) -> None:
+    """After the response: tell the team which open leads these listings match (hooze/portal/matching.py). Never slows the request."""
+    if not listing_ids:
+        return
+    cfg = await c.configs.load_active(tid)
+    lc = (cfg.capabilities or {}).get("listings") if cfg else None
+    if lc:
+        background.add_task(alert_matching_leads, db, Inv.from_config(lc, cfg.currency), listing_ids, events=c.events, source=source)
+
+
 @router.post("/v1/portal/listings")
-async def create_listing(body: ListingIn, ctx: Ctx = Depends(user_ctx)):
+async def create_listing(body: ListingIn, background: BackgroundTasks, ctx: Ctx = Depends(user_ctx)):
     ctx.require("listings.write")
     row = _clean_listing(body.model_dump())
     row["ref"] = row.get("ref") or _new_ref()
@@ -370,6 +415,8 @@ async def create_listing(body: ListingIn, ctx: Ctx = Depends(user_ctx)):
         raise _http(e)
     forget_vocab(ctx.tid)
     await ctx.audit("listing.create", "listing", out["id"], {"ref": out["ref"], "title": out["title"]})
+    if out.get("status") == "available":
+        await match_leads_later(ctx.c, ctx.tid, ctx.db, background, [out["id"]], "portal")
     return out
 
 
@@ -378,7 +425,7 @@ class BulkIn(BaseModel):
 
 
 @router.post("/v1/portal/listings/bulk")
-async def bulk_upsert(body: BulkIn, ctx: Ctx = Depends(user_ctx)):
+async def bulk_upsert(body: BulkIn, background: BackgroundTasks, ctx: Ctx = Depends(user_ctx)):
     """CSV / spreadsheet import: create new references, update existing ones (matched by `ref`). Nothing is deleted."""
     ctx.require("listings.write")
     try:
@@ -392,25 +439,47 @@ async def bulk_upsert(body: BulkIn, ctx: Ctx = Depends(user_ctx)):
             start += 1000
         created = updated = 0
         errors: list[str] = []
+        touched: list[str] = []                       # available after the import: checked against open leads afterwards
         for i, it in enumerate(body.items, 1):
             try:
                 ref = (it.ref or "").strip()
                 if ref and ref in existing:          # update ONLY the columns this row provides
                     row = _clean_listing(it.model_dump(exclude_unset=True))
                     row.pop("ref", None)
+                    if "media" in row:
+                        cur_media = (first(await ctx.db.table("listings").select("media").eq("id", existing[ref]).limit(1).execute()) or {}).get("media")
+                        row["media"] = _keep_media_origin(row["media"], cur_media)
                     await ctx.db.table("listings").update({**row, "updated_by": ctx.user["id"]}).eq("id", existing[ref]).execute(); updated += 1
+                    if row.get("status", "available") == "available" and MATCH_FIELDS & set(row):
+                        touched.append(existing[ref])
                 else:
                     row = _clean_listing(it.model_dump())
                     row["ref"] = ref or _new_ref()
                     out = (await ctx.db.table("listings").insert({**row, "created_by": ctx.user["id"], "updated_by": ctx.user["id"]}).execute()).data[0]
                     existing[out["ref"]] = out["id"]; created += 1
+                    if out.get("status") == "available":
+                        touched.append(out["id"])
             except HTTPException as he:
                 errors.append(f"row {i}: {he.detail}")
     except Exception as e:
         raise _http(e)
     forget_vocab(ctx.tid)
     await ctx.audit("listing.bulk_import", "listing", "", {"created": created, "updated": updated, "errors": len(errors)})
+    await match_leads_later(ctx.c, ctx.tid, ctx.db, background, touched, "import")
     return {"created": created, "updated": updated, "errors": errors[:50]}
+
+
+@router.post("/v1/portal/listings/import/xlsx")
+async def read_listing_workbook(file: UploadFile = File(...), ctx: Ctx = Depends(user_ctx)):
+    """An Excel workbook -> its sheets as rows of text, for the import screen to match columns and preview. Nothing is saved here: the
+    rows go back to the browser, and the import itself is the same /listings/bulk call as a CSV (hooze/portal/xlsx.py has the safety rules)."""
+    ctx.require("listings.write")
+    data = await file.read(XLSX_MAX + 1)
+    try:
+        sheets = await asyncio.to_thread(read_xlsx, data)        # CPU work off the event loop
+    except XlsxError as e:
+        raise HTTPException(422, str(e))
+    return {"sheets": sheets}
 
 
 async def _listing_or_404(ctx: Ctx, listing_id: str) -> dict:
@@ -431,7 +500,7 @@ async def get_listing(listing_id: str, ctx: Ctx = Depends(user_ctx)):
 
 
 @router.patch("/v1/portal/listings/{listing_id}")
-async def update_listing(listing_id: str, body: dict, ctx: Ctx = Depends(user_ctx)):
+async def update_listing(listing_id: str, body: dict, background: BackgroundTasks, ctx: Ctx = Depends(user_ctx)):
     ctx.require("listings.write")
     cur = await _listing_or_404(ctx, listing_id)
     try:
@@ -440,6 +509,10 @@ async def update_listing(listing_id: str, body: dict, ctx: Ctx = Depends(user_ct
         raise HTTPException(422, str(e)[:300])
     row = _clean_listing(merged.model_dump())
     row["ref"] = row.get("ref") or cur["ref"]
+    if "media" in body:
+        row["media"] = _keep_media_origin(row["media"], cur.get("media"))
+    else:
+        row.pop("media", None)                     # not edited: leave it exactly as stored (website copies, retries, failed records)
     changed = {k: v for k, v in row.items() if cur.get(k) != v}
     if not changed:
         return cur
@@ -454,6 +527,8 @@ async def update_listing(listing_id: str, body: dict, ctx: Ctx = Depends(user_ct
         raise _http(e)
     forget_vocab(ctx.tid)
     await ctx.audit("listing.update", "listing", listing_id, {"fields": sorted(k for k in changed if k != "updated_by"), "before_status": cur.get("status"), "after_status": row.get("status")})
+    if (out or {}).get("status") == "available" and MATCH_FIELDS & set(changed):
+        await match_leads_later(ctx.c, ctx.tid, ctx.db, background, [listing_id], "portal")
     return out
 
 
@@ -463,7 +538,7 @@ class StatusIn(BaseModel):
 
 
 @router.post("/v1/portal/listings/{listing_id}/status")
-async def set_listing_status(listing_id: str, body: StatusIn, ctx: Ctx = Depends(user_ctx)):
+async def set_listing_status(listing_id: str, body: StatusIn, background: BackgroundTasks, ctx: Ctx = Depends(user_ctx)):
     """Takes effect for the assistant on the very next customer message (it reads availability live)."""
     ctx.require("listings.status")
     if body.status == "archived":
@@ -473,12 +548,141 @@ async def set_listing_status(listing_id: str, body: StatusIn, ctx: Ctx = Depends
         return cur
     out = first(await ctx.db.table("listings").update({"status": body.status, "status_changed_at": ctx.c.clock().isoformat(), "updated_by": ctx.user["id"]}).eq("id", listing_id).execute())
     await ctx.audit("listing.status", "listing", listing_id, {"from": cur["status"], "to": body.status, "note": body.note})
+    if body.status == "available":                  # back on the market: someone may have been waiting for exactly this
+        await match_leads_later(ctx.c, ctx.tid, ctx.db, background, [listing_id], "portal")
     if body.status != "available":
         pending = (await ctx.db.table("bookings").select("id").eq("listing_id", listing_id).in_("status", ["pending", "confirmed"]).execute()).data or []
         if pending:
             await notify(ctx.db, kind="listing_unavailable_with_inspections", title=f"{cur['title']} is now {body.status}",
                          body=f"It still has {len(pending)} open inspection(s). Review them in Inspections.", link="/inspections", events=ctx.c.events)
     return out
+
+
+# ── team-only documents on a listing (audit HZ-023) ──────────────────
+# Title deeds, survey plans, IDs: stored in the PRIVATE bucket, never public, never on a customer card, never in the assistant's prompt
+# (the assistant reads the listings table; these live in their own table). Opened through a link that works for a few minutes; every
+# upload, opening and removal is in the activity log.
+DOC_LINK_SECONDS = 600
+
+
+def _media_or_503(ctx: Ctx):
+    if ctx.c.media is None:
+        raise HTTPException(503, "File storage isn't set up on this server yet. Ask Hooze to connect it.")
+    return ctx.c.media
+
+
+@router.post("/v1/portal/listings/media")
+async def upload_listing_media(file: UploadFile = File(...), ctx: Ctx = Depends(user_ctx)):
+    """One photo or MP4 video for a listing, straight from the team's phone or computer. It is checked from its own bytes (not the file
+    name), photos are turned upright, shrunk and stripped of their metadata (GPS position, camera), and it is stored in this agency's own
+    folder. The PUBLIC link comes back for the edit form to keep: WhatsApp fetches it when the assistant shows the listing.
+    A file that is uploaded but never saved on a listing is removed by the media clean-up after its age gate."""
+    ctx.require("listings.write")
+    media = _media_or_503(ctx)
+    s = ctx.c.settings
+    cap = max(s.media_max_image_mb, s.media_max_video_mb) * 1024 * 1024
+    data = await file.read(cap + 1)                                   # never buffer more than the largest allowed file
+    if len(data) > cap:
+        raise HTTPException(413, f"That file is larger than {max(s.media_max_image_mb, s.media_max_video_mb)} MB.")
+    try:        # a worker thread: resizing a big photo takes a second or two of CPU and must not stall the customer chats
+        out = await asyncio.to_thread(process_media, data, max_image_mb=s.media_max_image_mb, max_video_mb=s.media_max_video_mb, max_px=s.media_image_max_px)
+    except MediaError as e:
+        raise HTTPException(422, str(e))
+    if out.kind not in ("image", "video"):
+        raise HTTPException(422, "Only photos (JPG, PNG, WebP) and MP4 videos can be shown to customers. Title documents go under Team documents.")
+    path = f"{ctx.tid}/{uuid.uuid4().hex}.{out.ext}"
+    try:
+        url = await media.put(path, out.data, out.content_type)
+    except MediaStorageError as e:
+        await ctx.c.events.error("MEDIA_UPLOAD_FAILED", tenant_id=ctx.tid, error=str(e)[:200])
+        raise HTTPException(502, "Couldn't save the file. Please try again.")
+    await ctx.c.events.info("MEDIA_UPLOADED", tenant_id=ctx.tid, kind=out.kind, original_bytes=out.original_bytes, stored_bytes=len(out.data), by="portal")
+    return {"url": url, "type": out.kind, "bytes": len(out.data), "original_bytes": out.original_bytes}
+
+
+@router.get("/v1/portal/listings/{listing_id}/documents")
+async def list_listing_documents(listing_id: str, ctx: Ctx = Depends(user_ctx)):
+    await _listing_or_404(ctx, listing_id)
+    try:
+        rows = (await ctx.db.table("listing_documents").select("id, name, content_type, bytes, uploaded_by, created_at").eq("listing_id", listing_id)
+                .order("created_at", desc=True).limit(100).execute()).data or []
+    except Exception as e:
+        raise _http12(e)
+    users = await _users_by_id(ctx.db)
+    keep = ("id", "name", "content_type", "bytes", "uploaded_by", "created_at")          # never the storage path
+    return {"items": [{**{k: r.get(k) for k in keep}, "uploaded_by_name": (users.get(r.get("uploaded_by")) or {}).get("name")} for r in rows]}
+
+
+@router.post("/v1/portal/listings/{listing_id}/documents")
+async def upload_listing_document(listing_id: str, file: UploadFile = File(...), ctx: Ctx = Depends(user_ctx)):
+    ctx.require("listings.write")
+    await _listing_or_404(ctx, listing_id)
+    media = _media_or_503(ctx)
+    s = ctx.c.settings
+    cap = s.media_max_image_mb * 1024 * 1024
+    data = await file.read(cap + 1)
+    if len(data) > cap:
+        raise HTTPException(413, f"That file is larger than {s.media_max_image_mb} MB.")
+    try:
+        out = await asyncio.to_thread(process_media, data, max_image_mb=s.media_max_image_mb, max_video_mb=s.media_max_video_mb, max_px=s.media_image_max_px)
+    except MediaError as e:
+        raise HTTPException(422, str(e))
+    if out.kind not in ("document", "image"):
+        raise HTTPException(422, "Team documents must be a PDF or a photo (JPG, PNG, WebP).")
+    path = f"{ctx.tid}/{uuid.uuid4().hex}.{out.ext}"
+    try:
+        await media.put(path, out.data, out.content_type, private=True)
+    except MediaStorageError as e:
+        await ctx.c.events.error("MEDIA_UPLOAD_FAILED", tenant_id=ctx.tid, error=str(e)[:200], private=True)
+        raise HTTPException(502, "Couldn't save the file. Please try again.")
+    name = re.sub(r"[^\w .()-]", "", (file.filename or "document"))[:120] or "document"
+    try:
+        row = first(await ctx.db.table("listing_documents").insert({"listing_id": listing_id, "path": path, "name": name, "content_type": out.content_type,
+                                                                    "bytes": len(out.data), "uploaded_by": ctx.user["id"]}).execute())
+    except Exception as e:
+        try:
+            await media.delete([path], private=True)          # no row => no orphan file
+        except Exception:
+            pass
+        raise _http12(e)
+    await ctx.audit("listing.document_added", "listing", listing_id, {"name": name})
+    return {k: row[k] for k in ("id", "name", "content_type", "bytes", "created_at")}
+
+
+@router.get("/v1/portal/listings/{listing_id}/documents/{doc_id}/link")
+async def listing_document_link(listing_id: str, doc_id: str, ctx: Ctx = Depends(user_ctx)):
+    await _listing_or_404(ctx, listing_id)
+    try:
+        doc = first(await ctx.db.table("listing_documents").select("*").eq("id", doc_id).eq("listing_id", listing_id).limit(1).execute())
+    except Exception as e:
+        raise _http12(e)
+    if not doc:
+        raise HTTPException(404, "Document not found.")
+    try:
+        url = await _media_or_503(ctx).signed_url(doc["path"], DOC_LINK_SECONDS)
+    except MediaStorageError:
+        raise HTTPException(502, "Couldn't open the file right now. Please try again.")
+    await ctx.audit("listing.document_opened", "listing", listing_id, {"name": doc["name"]})
+    return {"url": url, "expires_in": DOC_LINK_SECONDS}
+
+
+@router.delete("/v1/portal/listings/{listing_id}/documents/{doc_id}")
+async def delete_listing_document(listing_id: str, doc_id: str, ctx: Ctx = Depends(user_ctx)):
+    ctx.require("listings.write")
+    await _listing_or_404(ctx, listing_id)
+    try:
+        doc = first(await ctx.db.table("listing_documents").select("*").eq("id", doc_id).eq("listing_id", listing_id).limit(1).execute())
+    except Exception as e:
+        raise _http12(e)
+    if not doc:
+        raise HTTPException(404, "Document not found.")
+    try:
+        await _media_or_503(ctx).delete([doc["path"]], private=True)
+    except MediaStorageError:
+        raise HTTPException(502, "Couldn't remove the file right now. Nothing was changed. Please try again.")
+    await ctx.db.table("listing_documents").delete().eq("id", doc_id).execute()
+    await ctx.audit("listing.document_removed", "listing", listing_id, {"name": doc["name"]})
+    return {"deleted": True}
 
 
 # ════════════════════════════ leads ════════════════════════════
@@ -573,7 +777,12 @@ async def update_lead(lead_id: str, body: LeadPatch, ctx: Ctx = Depends(user_ctx
         patch["next_follow_up_at"] = None
     if not patch:
         return lead
-    out = first(await ctx.db.table("leads").update(patch).eq("id", lead_id).execute())
+    try:
+        out = first(await ctx.db.table("leads").update(patch).eq("id", lead_id).execute())
+    except Exception as e:
+        if not is_unique_violation(e):
+            raise
+        raise HTTPException(409, "This customer already has an open lead. Work that one, or close it before reopening this one.")
     for k, kind in (("stage", "stage"), ("assigned_user_id", "assigned"), ("priority", "priority"), ("next_follow_up_at", "follow_up")):
         if k in patch and patch[k] != lead.get(k):
             await lead_event(ctx.db, lead_id, kind, actor_type="user", actor_id=ctx.user["id"], data={"from": lead.get(k), "to": patch[k]})
@@ -624,14 +833,56 @@ async def list_inspections(ctx: Ctx = Depends(user_ctx), view: str = "upcoming",
         q = q.eq("assigned_user_id", ctx.user["id"])
     try:
         rows, total = await _page(q, page, page_size)
+    except Exception as e:
+        raise _http(e)
+    return {"items": await _with_people(ctx, rows), "total": total}
+
+
+async def _with_people(ctx: Ctx, rows: list[dict]) -> list[dict]:
+    """Inspections as the portal shows them: with the customer, the listing (title, area, status) and who is attending."""
+    try:
         users = await _users_by_id(ctx.db)
-        lids = [r["listing_id"] for r in rows if r.get("listing_id")]
+        lids = sorted({r["listing_id"] for r in rows if r.get("listing_id")})
         listings = {r["id"]: r for r in ((await ctx.db.table("listings").select("id, ref, title, location, status").in_("id", lids).execute()).data or [])} if lids else {}
     except Exception as e:
         raise _http(e)
     contacts = await _contacts(ctx.db, [r["contact_id"] for r in rows])
-    return {"items": [{**r, "contact": contacts.get(r["contact_id"]), "listing": listings.get(r.get("listing_id")),
-                       "assignee": users.get(r.get("assigned_user_id"), {}).get("name")} for r in rows], "total": total}
+    return [{**r, "contact": contacts.get(r["contact_id"]), "listing": listings.get(r.get("listing_id")),
+             "assignee": users.get(r.get("assigned_user_id"), {}).get("name")} for r in rows]
+
+
+CALENDAR_MAX_DAYS = 45            # a month grid with the days of the weeks around it
+CALENDAR_MAX_ROWS = 1000
+
+
+def _instant(v: str) -> datetime:
+    d = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+@router.get("/v1/portal/inspections/calendar")
+async def inspections_calendar(start: str, end: str, ctx: Ctx = Depends(user_ctx), mine: bool = False):
+    """Everything with a date between `start` and `end`: confirmed, done and no-show inspections on their date, and requests still waiting
+    on the date the customer suggested (marked, so they are never mistaken for a confirmed visit). Cancelled and declined ones are left off."""
+    try:
+        a, b = _instant(start), _instant(end)
+    except ValueError:
+        raise HTTPException(422, "start and end must be dates and times (ISO-8601).")
+    if b <= a or b - a > timedelta(days=CALENDAR_MAX_DAYS):
+        raise HTTPException(422, f"Ask for at most {CALENDAR_MAX_DAYS} days at a time.")
+    lo, hi = a.isoformat(), b.isoformat()
+    booked = ctx.db.table("bookings").select("*").in_("status", ["confirmed", "completed", "no_show"]).gte("scheduled_at", lo).lt("scheduled_at", hi)
+    asked = ctx.db.table("bookings").select("*").eq("status", "pending").gte("suggested_at", lo).lt("suggested_at", hi)
+    if mine:
+        booked, asked = booked.eq("assigned_user_id", ctx.user["id"]), asked.eq("assigned_user_id", ctx.user["id"])
+    try:
+        rows = (await booked.order("scheduled_at").limit(CALENDAR_MAX_ROWS + 1).execute()).data or []
+        rows += (await asked.order("suggested_at").limit(CALENDAR_MAX_ROWS + 1).execute()).data or []
+    except Exception as e:
+        raise _http(e)
+    truncated = len(rows) > CALENDAR_MAX_ROWS
+    rows = sorted(rows, key=lambda r: str(r.get("scheduled_at") or r.get("suggested_at")))[:CALENDAR_MAX_ROWS]
+    return {"items": await _with_people(ctx, rows), "truncated": truncated, "start": lo, "end": hi}
 
 
 class ScheduleIn(BaseModel):
@@ -744,7 +995,8 @@ async def conversation_messages(conversation_id: str, ctx: Ctx = Depends(user_ct
     contact = (await _contacts(ctx.db, [conv["contact_id"]])).get(conv["contact_id"])
     lead = None
     try:
-        lead = first(await ctx.db.table("leads").select("id, stage, priority, summary").eq("contact_id", conv["contact_id"]).limit(1).execute())
+        found = await lead_for_contact(ctx.db, conv["contact_id"])
+        lead = {k: found.get(k) for k in ("id", "stage", "priority", "summary")} if found else None
     except Exception:
         pass
     return {"conversation": conv, "contact": contact, "lead": lead, "messages": list(reversed(rows))}
@@ -785,7 +1037,9 @@ async def toggle_assistant(conversation_id: str, action: str, ctx: Ctx = Depends
         raise HTTPException(404, "not found")
     ctx.require("conversations.control")
     conv = await _conv_or_404(ctx, conversation_id)
-    await set_ai_paused(ctx.db, conv["contact_id"], action == "pause", conversation_id=conversation_id)
+    who = ctx.user.get("name") or ctx.user["email"]
+    await set_ai_paused(ctx.db, conv["contact_id"], action == "pause", conversation_id=conversation_id,
+                        note=f"{who} took over this chat." if action == "pause" else f"{who} handed the chat back to the assistant.")
     await ctx.audit(f"conversation.assistant_{action}", "conversation", conversation_id)
     return {"status": "handoff" if action == "pause" else "active"}
 
@@ -908,8 +1162,10 @@ class SettingsIn(BaseModel):
     slot_minutes: int = Field(60, ge=15, le=240)
     holidays: list[Holiday] = Field(default_factory=list, max_length=100)
     closure: Optional[Closure] = None
-    escalation: dict[str, str] = Field(default_factory=dict)
+    escalation: dict[str, Any] = Field(default_factory=dict)
     auto_assign: bool = False
+    handback_hours: int = Field(24, ge=0, le=720)                # the assistant answers again after this long without a team reply; 0 = never
+    reply_target_minutes: int = Field(DEFAULT_REPLY_TARGET_MINUTES, ge=0, le=1440)   # tell the team when a taken-over chat waits longer; 0 = off
 
 
 @router.get("/v1/portal/settings")
@@ -919,7 +1175,9 @@ async def get_settings(ctx: Ctx = Depends(user_ctx)):
     except Exception as e:
         raise _http(e)
     cfg = await ctx.c.configs.load_active(ctx.tid)
+    hb = ((row or {}).get("escalation") or {}).get("handback_hours")
     return {"settings": row or {"inspection_hours": {}, "slot_minutes": 60, "holidays": [], "closure": None, "escalation": {}, "auto_assign": False},
+            "handback_hours": int(hb) if hb is not None else int(DEFAULT_HANDBACK_HOURS), "reply_target_minutes": target_of(row),
             "business_hours": dict(cfg.hours) if cfg else {}, "assistant_mode": cfg.mode if cfg else None,
             "staff_alert_numbers": len(cfg.staff_numbers) if cfg else 0}
 
@@ -934,7 +1192,11 @@ async def save_settings(body: SettingsIn, ctx: Ctx = Depends(user_ctx)):
             raise HTTPException(422, "Each day needs an opening and a closing time like 09:00 and 17:00, opening first.")
     if body.closure and body.closure.from_[:10] > body.closure.to[:10]:
         raise HTTPException(422, "A closure must end on or after the day it starts.")
-    esc = {k: str(v).strip()[:120] for k, v in body.escalation.items() if k in ("name", "phone", "email") and str(v).strip()}
+    esc: dict = {k: str(v).strip()[:120] for k, v in body.escalation.items() if k in ("name", "phone", "email") and str(v).strip()}
+    if 0 < body.reply_target_minutes < MIN_TARGET:
+        raise HTTPException(422, f"The reply target must be at least {MIN_TARGET} minutes (or off).")
+    esc["handback_hours"] = body.handback_hours                  # stored with the hand-off contact: no schema change needed
+    esc["reply_target_minutes"] = body.reply_target_minutes
     row = {"inspection_hours": body.inspection_hours, "slot_minutes": body.slot_minutes, "holidays": [h.model_dump() for h in body.holidays],
            "closure": body.closure.model_dump(by_alias=True) if body.closure else None, "escalation": esc, "auto_assign": body.auto_assign,
            "updated_at": ctx.c.clock().isoformat()}
@@ -947,6 +1209,66 @@ async def save_settings(body: SettingsIn, ctx: Ctx = Depends(user_ctx)):
         raise _http(e)
     await ctx.audit("settings.update", "agency_settings", ctx.tid, {"fields": sorted(row)})
     return {"settings": row}
+
+
+# ════════════════════════════ WhatsApp connection ════════════════════════════
+# A phone that was logged out, reset or replaced drops the WhatsApp link, and the assistant goes silent. The agency's owner or admin can
+# see that here and re-link the number by scanning a QR code with the business phone, without waiting for Hooze support. Only the
+# connection is exposed: never the Evolution server address, the instance key or the webhook secret. Asking for a QR code never logs the
+# current session out (Evolution's connect call returns "open" for a linked number). Every reconnect attempt is in the activity log.
+_STATE_WORDS = {"CONNECTED": "connected", "CONNECTING": "connecting", "DISCONNECTED": "disconnected"}
+
+
+async def _agency_channels(ctx: Ctx) -> list[dict]:
+    return (await ctx.c.pdb.table("channels").select("*").eq("tenant_id", ctx.tid).neq("status", "disabled").order("created_at").execute()).data or []
+
+
+async def _agency_channel(ctx: Ctx, channel_id: str) -> dict:
+    ch = next((x for x in await _agency_channels(ctx) if x["id"] == channel_id), None)
+    if not ch:
+        raise HTTPException(404, "WhatsApp number not found.")
+    return ch
+
+
+async def _state(ctx: Ctx, ch: dict) -> str:
+    try:
+        return _STATE_WORDS.get(await asyncio.wait_for(ctx.c.adapters.for_channel(ch).connection_status(), 6.0), "unknown")
+    except Exception:
+        return "unknown"
+
+
+@router.get("/v1/portal/whatsapp")
+async def whatsapp_status(ctx: Ctx = Depends(user_ctx)):
+    ctx.require("settings.write")
+    chans = await _agency_channels(ctx)
+    states = await asyncio.gather(*(_state(ctx, ch) for ch in chans))
+    return {"numbers": [{"id": ch["id"], "label": f"WhatsApp number {i}" if len(chans) > 1 else "Your WhatsApp number", "connection": st,
+                         "added_at": ch.get("created_at")} for i, (ch, st) in enumerate(zip(chans, states), 1)]}
+
+
+async def _qr(ctx: Ctx, ch: dict) -> dict:
+    try:
+        r = await asyncio.wait_for(ctx.c.adapters.for_channel(ch).fetch_qr(), 20.0)
+    except Exception:
+        raise HTTPException(502, "WhatsApp didn't send a QR code just now. Wait a few seconds and try again; if it keeps failing, contact Hooze support.")
+    return {"connected": bool(r.get("connected")), "qr_base64": r.get("qr_base64"), "pairing_code": r.get("pairing_code")}
+
+
+@router.post("/v1/portal/whatsapp/{channel_id}/reconnect")
+async def whatsapp_reconnect(channel_id: str, ctx: Ctx = Depends(user_ctx)):
+    """Start re-linking: the first QR code (or "already connected"). Logged."""
+    ctx.require("settings.write")
+    ch = await _agency_channel(ctx, channel_id)
+    out = await _qr(ctx, ch)
+    await ctx.audit("whatsapp.reconnect_started", "channel", channel_id, {"already_connected": out["connected"]})
+    return out
+
+
+@router.get("/v1/portal/whatsapp/{channel_id}/qr")
+async def whatsapp_qr(channel_id: str, ctx: Ctx = Depends(user_ctx)):
+    """A fresh QR code while the screen is open (WhatsApp's codes expire in about 20 seconds), until the phone has scanned it."""
+    ctx.require("settings.write")
+    return await _qr(ctx, await _agency_channel(ctx, channel_id))
 
 
 # ════════════════════════════ notifications + audit ════════════════════════════

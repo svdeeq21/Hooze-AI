@@ -194,9 +194,51 @@ def rank_by_requirements(items: list[dict], turn) -> list[dict]:
     return [it for _, _, it in ranked]
 
 
+KEYWORD_FALLBACK_ROWS = 300
+_STOP = set("""the and for you your with this that have has what how much can please pls want need looking like any are there from about get got
+its yes yeah okay thanks thank hello good morning evening afternoon price show send see does will would could one some also just them they
+how when where which who sir madam abeg dey wan make una fit how far""".split())
+
+
+def customer_words(turn) -> set[str]:
+    """Words the CUSTOMER used (latest + previous two messages + their recorded details): what a keyword search should look for."""
+    slots = ((turn.contact.get("attributes") or {}).get("slots") or {})
+    said = [turn.text or "", *[m["content"] for m in (turn.history or []) if m.get("sender_type") == "contact" and m.get("content")][-2:],
+            *[str(v) for v in slots.values() if v not in (None, "", [])]]
+    return {w for w in re.findall(r"[a-z0-9]+", " ".join(said).lower()) if len(w) > 2 and w not in _STOP}
+
+
+def keyword_rank(rows: list[dict], words: set[str]) -> list[dict]:
+    """Records ordered by how many of the customer's words they contain (title words count three times)."""
+    scored = []
+    for i, r in enumerate(rows):
+        title = set(re.findall(r"[a-z0-9]+", (r.get("title") or "").lower()))
+        body = set(re.findall(r"[a-z0-9]+", f"{r.get('content') or ''} {(r.get('data') or {}).get('location') or ''}".lower()))
+        score = 3 * len(words & title) + len(words & body)
+        if score:
+            scored.append((-score, i, r))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [r for _, _, r in scored]
+
+
 @register
 class KnowledgeCapability(Capability):
     name = "knowledge"
+
+    async def _keyword_fallback(self, turn) -> list[dict]:
+        """When the smart (meaning-based) search is down - no embedding provider, a quota, an outage - look for the customer's own words
+        in the business's records instead of answering "lookup unavailable" (audit HZ-020: real turns went out with no records at all).
+        Reads at most KEYWORD_FALLBACK_ROWS of the newest records: a degraded mode, and labelled as such in the prompt."""
+        words = customer_words(turn)
+        if not words:
+            return []
+        try:
+            rows = (await turn.db.table("knowledge_items").select("id, kind, title, content, data, media, is_active").eq("is_active", True)
+                    .order("updated_at", desc=True).limit(KEYWORD_FALLBACK_ROWS).execute()).data or []
+        except Exception:
+            return []
+        top_k = self.config.get("top_k", 5)
+        return rank_by_requirements(keyword_rank(rows, words)[: top_k * 3], turn)[:top_k]
 
     async def _recent(self, turn, have: set) -> list[dict]:
         """Records the customer was shown or told about on recent turns stay available, so "yes", "send it" and "the pictures?" still work."""
@@ -208,6 +250,7 @@ class KnowledgeCapability(Capability):
         return [by_id[i] for i in ids if i in by_id]
 
     async def context(self, turn) -> str:
+        degraded = False
         try:
             emb = await turn.llm.embed(turn.tenant_id, search_text(turn), fail_fast=True)
             top_k = self.config.get("top_k", 5)
@@ -218,19 +261,26 @@ class KnowledgeCapability(Capability):
             items = items + await self._recent(turn, {it["id"] for it in items})
         except Exception as e:
             await turn.events.warn("KNOWLEDGE_LOOKUP_FAILED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, error=str(e)[:160])
-            return "RELEVANT RECORDS: (lookup unavailable — do not state specifics; offer to have a person follow up)"
+            items = await self._keyword_fallback(turn)
+            if not items:
+                return "RELEVANT RECORDS: (lookup unavailable — do not state specifics; offer to have a person follow up)"
+            items = items + await self._recent(turn, {it["id"] for it in items})
+            degraded = True
+            await turn.events.info("KNOWLEDGE_KEYWORD_FALLBACK", tenant_id=turn.tenant_id, trace_id=turn.trace_id, found=len(items))
         refs = {f"K{i + 1}": it for i, it in enumerate(items)}
         turn.scratch["knowledge_refs"] = refs
         turn.scratch["knowledge_recent"] = [it["id"] for it in items[:3]]
         if not refs:
             return "RELEVANT RECORDS: (none matched). Do not invent any; say you'll check, or ask what they're looking for."
-        lines = ["RELEVANT RECORDS (verified). State ONLY what is written here. Answer questions in your own words from the record text.",
+        lines = [("RELEVANT RECORDS (verified, but found by KEYWORD because the smart search is down: they may not be the best matches, so "
+                  "check each fits what the customer asked before offering it). " if degraded else "RELEVANT RECORDS (verified). ")
+                 + "State ONLY what is written here. Answer questions in your own words from the record text.",
                  "To SHOW a record (the customer asks for details, photos, pictures, a video, the brochure or the link, or says yes when you offered "
                  "to show it), propose share_item with its ref: it sends the full card and the files listed. Never hand the chat to a person "
                  "for this, and never offer photos a record doesn't have."]
         for ref, it in refs.items():
             fit = it.get("_fit")
-            lines.append(f"[{ref}] {it.get('title', '')}: {strip_internal(it.get('content') or '')[:500]} [{media_note(it)}]" + (f" [{fit}]" if fit else ""))
+            lines.append(f"[{ref}] {guards.record_text(it.get('title', ''), 200)}: {guards.record_text(strip_internal(it.get('content') or ''), 500)} [{media_note(it)}]" + (f" [{fit}]" if fit else ""))
         return "\n".join(lines)
 
     async def after_turn(self, turn) -> None:

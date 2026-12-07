@@ -9,7 +9,7 @@ from hooze.capabilities.knowledge import sync_documents
 from hooze.config_engine.compiler import compile_config
 from hooze.config_engine.schema import BusinessConfig
 from hooze.config_engine.validator import ValidationReport, validate
-from hooze.kernel.db import first
+from hooze.kernel.db import fetch_all, first
 
 
 @dataclass
@@ -85,10 +85,12 @@ async def _seed_catalog(db, catalog: list[dict]) -> dict:
     pruned by this function."""
     if not catalog:
         return {"products_created": 0, "products_updated": 0, "products_removed": 0, "options_added": 0, "options_updated": 0, "options_removed": 0}
-    existing_rows = (await db.table("products").select("*").execute()).data or []
-    groups = (await db.table("modifier_groups").select("*").execute()).data or []
+    # Paged (audit HZ-018): Supabase cuts a response at 1,000 rows, so a bigger menu used to look smaller here and the unseen
+    # products were created AGAIN on every activation.
+    existing_rows = await fetch_all(lambda: db.table("products").select("*").order("id"))
+    groups = await fetch_all(lambda: db.table("modifier_groups").select("*").order("id"))
     mods_by_group: dict = {}
-    for m in (await db.table("modifiers").select("*").execute()).data or []:
+    for m in await fetch_all(lambda: db.table("modifiers").select("*").order("id")):
         mods_by_group.setdefault(m["group_id"], []).append(m)
     existing: dict = {}
     stale: list[dict] = []                      # rows to delete: not in the config, or a second row carrying the same name

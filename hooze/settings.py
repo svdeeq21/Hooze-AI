@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     alert_dedupe_minutes: int = 30
     maintenance_enabled: bool = True            # run the recovery/monitor loop inside this process
     channel_check_interval_seconds: int = 120
+    reply_check_interval_seconds: int = 60   # taken-over chats where a customer waits past the agency's reply target (hooze/portal/reply_watch.py)
     webhook_allow_query_token: bool = False   # legacy ?token= form puts the secret in access logs; header (x-hooze-secret) only by default
     webhook_max_bytes: int = 5_000_000        # larger webhook bodies are refused (413) before they are parsed: memory/DoS ceiling
     max_inbound_chars: int = 4000             # longer customer messages are cut to this before the AI sees them (cost ceiling). 0 = no limit
@@ -72,6 +73,7 @@ class Settings(BaseSettings):
     llm_outage_attempts: int = 3                  # when EVERY provider fails: hold + retry this many times, then hand to a human
     channel_reemit_seconds: int = 1800            # a WhatsApp number that stays disconnected is re-reported at most this often
     llm_provider_cooldown_seconds: float = 30.0   # a provider that just failed is skipped this long (0 disables)
+    llm_startup_check: bool = True                # at start-up, ask each configured model one tiny question; a failure alerts (never blocks boot)
 
     # Platform auth
     platform_admin_key: str = ""      # can create tenants / channels

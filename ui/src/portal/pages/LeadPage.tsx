@@ -14,7 +14,9 @@ function eventText(e: LeadEvent, d: LeadDetail, stage: (s: string) => string, bo
   const who = e.actor_type === "user" ? e.actor_name || "A team member" : e.actor_type === "assistant" || e.actor_type === "system" ? "Assistant" : "Hooze";
   const x = e.data || {};
   switch (e.kind) {
-    case "created": return "Lead created from a WhatsApp conversation";
+    case "created": return x.returning ? "A past customer came back with a new enquiry" : "Lead created from a WhatsApp conversation";
+    case "reopened": return `The customer came back, so the lead was reopened${x.from ? ` (it was ${stage(String(x.from))}${x.lost_reason ? `: ${x.lost_reason}` : ""})` : ""}`;
+    case "handback": return "The team had gone quiet, so the assistant took the chat back";
     case "stage": return `${who} moved it ${x.from ? `from ${stage(x.from)} ` : ""}to ${stage(x.to)}`;
     case "assigned": return x.auto ? "Assigned automatically" : x.to ? `${who} assigned it` : `${who} unassigned it`;
     case "handoff": return x.reason ? `Handed to your team: ${handoffWhy(String(x.reason))}` : "Handed to your team";

@@ -197,7 +197,8 @@ async def test_platform_endpoints_need_the_platform_key(re_world):
         assert (await c.post("/v1/platform/tenants", json={"slug": "x2", "name": "n"}, headers={"x-api-key": tenant_key})).status_code == 403    # tenant key != platform
 
 
-async def test_a_tenant_key_reaches_only_its_own_tenant_and_revocation_works():
+async def test_a_tenant_key_reaches_only_its_own_tenant_and_revocation_works(monkeypatch):
+    from hooze.api import deps
     a = await make_world(realestate_config(), tenant_name="acme")
     b = await make_world(food_config(), tenant_name="bolt", db=a.db, clock=a.clock)
     async with client(container(a)) as c:
@@ -207,7 +208,9 @@ async def test_a_tenant_key_reaches_only_its_own_tenant_and_revocation_works():
         for other in (a.tid, b.tid):
             assert (await c.get(f"/v1/tenants/{other}/conversations", headers={"x-api-key": key})).status_code == 403    # cannot address another tenant
         assert (await c.get(f"/v1/tenants/{a.tid}/conversations", headers={"x-api-key": PLATFORM})).status_code == 200    # platform can
-        a.db.rows("api_keys")[-1]["revoked_at"] = "2026-09-24T00:00:00+00:00"
+        a.db.rows("api_keys")[-1]["revoked_at"] = "2026-09-24T00:00:00+00:00"     # revoked by hand in the database, not through the API
+        later = deps._mono() + deps.KEY_CACHE_SECONDS + 1                         # (the API revoke is immediate: tests/test_security_fixes.py)
+        monkeypatch.setattr(deps, "_mono", lambda: later)                         # takes effect once the one-minute key cache expires
         assert (await c.get(f"/v1/tenants/{kt}/conversations", headers={"x-api-key": key})).status_code == 401
 
 

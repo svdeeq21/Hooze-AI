@@ -10,7 +10,7 @@ const COLS: Record<string, string[]> = {
   category: ["category", "purpose", "for", "listing type", "rent/sale"],
   item_type: ["type", "property type", "item type", "kind"],
   status: ["status", "availability"],
-  price: ["price", "amount", "rent", "cost", "price (ngn)", "price ngn"],
+  price: ["price", "amount", "rent", "cost", "price (ngn)", "price ngn", "asking", "asking price", "selling price", "sale price", "rent per annum", "annual rent", "price (₦)", "price ₦"],
   price_period: ["period", "price period", "per", "billing", "payment period"],
   location: ["location", "area", "neighbourhood", "neighborhood", "address"],
   city: ["city", "state", "town"],
@@ -32,19 +32,53 @@ const norm = (s: string) => s.trim().toLowerCase().replace(/[_-]+/g, " ").replac
 
 export interface ListingImport { items: ListingInput[]; skipped: number; used: string[]; ignored: string[] }
 
-export function rowsToListings(rows: string[][], opts: { categories: string[]; attributes: Attribute[]; currency: string }): ListingImport {
+/** What a column can be used as: a listing field, or one of the agency's own details ("attr:bedrooms"). */
+export type ColumnTarget = keyof typeof COLS | `attr:${string}`;
+export const FIELD_LABEL: Record<keyof typeof COLS, string> = {
+  ref: "Reference", title: "Title", description: "Description", category: "Category (rent, sale…)", item_type: "Type", status: "Availability",
+  price: "Price", price_period: "Price period (year, month…)", location: "Location / area", city: "City", features: "Features",
+  media: "Photo or video links", url: "Web page link", internal_notes: "Internal notes (staff only)",
+};
+
+/** The column each field comes from, by the column's heading (any order, common spellings). Each field and each column is used once. */
+export function detectColumns(header: string[], attributes: Attribute[]): (ColumnTarget | null)[] {
+  const h = header.map(norm);
+  const out: (ColumnTarget | null)[] = h.map(() => null);
+  for (const [field, names] of Object.entries(COLS) as [keyof typeof COLS, string[]][]) {
+    const i = h.findIndex((x, j) => out[j] === null && names.includes(x));
+    if (i >= 0) out[i] = field;
+  }
+  // the agency's own details: by name or label, then the short forms people type ("Beds" for Bedrooms, "Baths", "Toilet" for Toilets).
+  // Only a guess: the import screen shows every match and the person can change it before anything is saved.
+  for (const pass of [exactAttr, shortAttr]) {
+    for (const a of attributes) {
+      if (out.some((t) => t === `attr:${a.name}`)) continue;
+      const i = h.findIndex((x, j) => out[j] === null && pass(x, a));
+      if (i >= 0) out[i] = `attr:${a.name}`;
+    }
+  }
+  return out;
+}
+const one = (s: string) => s.replace(/[^a-z0-9 ]/g, "").replace(/s$/, "");
+const exactAttr = (x: string, a: Attribute) => x === norm(a.name) || x === norm(a.label);
+const shortAttr = (x: string, a: Attribute) => {
+  const w = one(x);
+  if (w.length < 3) return false;
+  return [norm(a.name), norm(a.label)].some((n) => one(n) === w || (n.startsWith(w) && /^[a-z]+$/.test(w)));
+};
+
+/** Rows (the first one holds the headings) -> listings. `mapping` (one target per column) overrides what the headings say. */
+export function rowsToListings(rows: string[][], opts: { categories: string[]; attributes: Attribute[]; currency: string }, mapping?: (ColumnTarget | null)[]): ListingImport {
   if (rows.length < 2) return { items: [], skipped: 0, used: [], ignored: [] };
   const header = rows[0].map(norm);
+  const targets = mapping ?? detectColumns(rows[0], opts.attributes);
   const col: Record<string, number> = {};
-  for (const [field, names] of Object.entries(COLS)) {
-    const i = header.findIndex((h) => names.includes(h));
-    if (i >= 0 && !Object.values(col).includes(i)) col[field] = i;
-  }
   const attrCol: Record<string, number> = {};
-  for (const a of opts.attributes) {
-    const i = header.findIndex((h, j) => !Object.values(col).includes(j) && (h === norm(a.name) || h === norm(a.label)));
-    if (i >= 0) attrCol[a.name] = i;
-  }
+  targets.forEach((t, i) => {
+    if (!t) return;
+    if (t.startsWith("attr:")) { const n = t.slice(5); if (attrCol[n] === undefined && opts.attributes.some((a) => a.name === n)) attrCol[n] = i; }
+    else if (col[t] === undefined) col[t] = i;
+  });
   const usedIdx = new Set([...Object.values(col), ...Object.values(attrCol)]);
   const items: ListingInput[] = [];
   let skipped = 0;

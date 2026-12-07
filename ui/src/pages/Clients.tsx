@@ -18,12 +18,13 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { api } from "../lib/api";
 import { ago, errMsg, slugify } from "../lib/util";
 import { Badge, Button, Card, CopyField, Empty, ErrorBox, Field, Input, Loading, Modal, PageHeader, StatusBadge, useToast } from "../components/ui";
+import { live } from "../lib/poll";
 
 export default function Clients() {
   const toast = useToast();
   const qc = useQueryClient();
   const nav = useNavigate();
-  const q = useQuery({ queryKey: ["tenants"], queryFn: api.tenants, refetchInterval: 15000 });
+  const q = useQuery({ queryKey: ["tenants"], queryFn: api.tenants, ...live(15000) });
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");

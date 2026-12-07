@@ -25,6 +25,7 @@ configuration (see config_engine/presets.py for the real-estate preset).
 from __future__ import annotations
 import re, time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime
 from typing import Any, Optional
 
@@ -50,17 +51,44 @@ RESET = re.compile(r"\b(start (?:over|again)|forget (?:everything|all that)|new 
 REJECT = re.compile(r"\b(forget|remove|drop|skip|scrap|not interested in|don'?t (?:want|like)|no to|cancel|not (?:that|the)|exclude)\b", re.I)
 MUST = re.compile(r"\b(must|need|needs|have to|has to|required|essential|non-negotiable|a must)\b", re.I)
 QUESTION = re.compile(r"\?|^\s*(does|do|is|are|has|have|can|could|what|how|which|when|where|will|any)\b", re.I)
+# "do you have a flat in Jabi?", "is there any land in Kuje?", "una get duplex for Lugbe?": a question that IS the search (unlike "is it a duplex?")
+SEARCH_Q = re.compile(r"\b(do you have|do you get|have you got|got any|is there|are there|any|anything|what about|how about|do you sell|una get|you get|"
+                      r"available|looking for|i need|i want)\b", re.I)
+# an area they name that the agency has no record of: "for Idu", "in Dei-Dei". Capitalised words only (lowercase is too often not a place).
+PLACE_PHRASE = re.compile(r"\b(?:in|at|around|near|for|inside|within|close to|off)\s+((?:[A-Z][\w'’-]+)(?:[ -](?:[A-Z][\w'’-]+|\d{1,2}))?)")
+NOT_PLACES = {"me", "my", "us", "our", "you", "your", "him", "her", "them", "mum", "mom", "dad", "wife", "husband", "family", "kids", "children",
+              "sale", "rent", "cash", "naira", "now", "today", "tomorrow", "weekend", "morning", "afternoon", "evening", "night", "sir", "ma", "madam",
+              "god", "jesus", "allah", "nigeria", "fct", "naija", "the", "a", "an", "this", "that", "good", "nice", "total", "advance", "instalments",
+              "installments", "person", "dollars", "usd", "christmas", "easter", "sallah", "ramadan", "january", "february", "march", "april", "may",
+              "june", "july", "august", "september", "october", "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday",
+              "saturday", "sunday", "i", "it", "real", "estate", "investment", "office", "business", "work", "school", "church", "mosque", "year", "month"}
+# Typed in lowercase ("in mpape, not more than 50m"), one word only, and only where the message is a search and the word ends the phrase
+# (a comma, the end, or "for / under / not more than..."). Never after "for" ("for sale"), and never a word on this list or one ending in -ing.
+LOWER_PLACE = re.compile(r"\b(?:in|at|around|near|inside|within|off)\s+([a-z][a-z'’]{2,}(?:-[a-z]{2,})?)"
+                         r"(?=\s*(?:[,.;!?)]|$)|\s+(?:for|under|below|not|within|budget|between|from|max|maximum|less|no|area|axis|district|side|pls|please|abeg|o)\b)")
+LOWER_NOT_PLACES = {"full", "time", "mind", "view", "place", "case", "fact", "general", "particular", "town", "city", "there", "here", "which", "any", "all",
+                    "once", "least", "last", "first", "home", "need", "progress", "stock", "budget", "range", "hand", "bulk", "addition", "detail", "details",
+                    "pictures", "picture", "photos", "photo", "videos", "video", "english", "hausa", "yoruba", "igbo", "pidgin", "charge", "touch", "kind",
+                    "love", "future", "question", "mine", "ours", "yours", "one", "two", "three", "four", "five", "weeks", "days", "months", "years",
+                    "property", "properties", "market", "road", "airport", "junction", "hospital", "university", "centre", "center", "express", "expressway",
+                    "area", "village", "street", "close", "location", "neighbourhood", "neighborhood", "whatsapp", "chat", "line", "private", "public", "dm",
+                    "inbox", "kobo", "dollar", "pounds", "transfer", "bank", "card", "installment", "instalment"}           # on top of NOT_PLACES
 REF_Q = re.compile(r"\b(does|is|has|was) (it|that|this|the \w+ one)\b|\b(that|this) one\b", re.I)
 FOCUS_WORDS = re.compile(r"\b(it|that|this|that one|this one|that property|this property|that house|that flat|that place|the property|the house|the flat)\b", re.I)
 
 
 def _norm(s: Any) -> str:
-    return re.sub(r"\s+", " ", str(s or "").strip().lower())
+    return " ".join(str(s or "").split()).lower()
+
+
+@lru_cache(maxsize=8192)
+def _word_re(phrase: str) -> "re.Pattern":
+    return re.compile(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])")
 
 
 def _has_word(text: str, phrase: str) -> bool:
     """Whole-word / whole-phrase match. NEVER a substring test ("port" must not match "airport")."""
-    return bool(phrase) and re.search(r"(?<![a-z0-9])" + re.escape(phrase.lower()) + r"(?![a-z0-9])", text) is not None
+    return bool(phrase) and _word_re(phrase.lower()).search(text) is not None
 
 
 def _num(v: Any) -> Optional[float]:
@@ -87,12 +115,23 @@ class Inv:
     nearby: dict = field(default_factory=dict)
     price_tolerance: float = 0.15
     currency: str = "NGN"
+    family_of: dict = field(default_factory=dict)      # item type -> family (Inventory.type_families): another family is never "close"
+    around: dict = field(default_factory=dict)         # area -> areas next to it, BOTH directions of `nearby` (for the general picture only)
 
     @classmethod
     def from_config(cls, c: dict, currency: str) -> "Inv":
+        from hooze.config_engine.presets import default_type_families
+        near = {_norm(k): [_norm(x) for x in v] for k, v in (c.get("nearby") or {}).items()}
+        around: dict[str, list[str]] = {}
+        for k, vs in near.items():
+            for v in vs:
+                around.setdefault(k, []).append(v)
+                around.setdefault(v, []).append(k)
+        fams = c.get("type_families") or default_type_families(c.get("item_types"))
         return cls(noun=c.get("noun") or "listing", categories=c.get("categories") or {}, item_types=c.get("item_types") or {},
-                   attributes=c.get("attributes") or [], features=c.get("features") or {}, nearby={_norm(k): [_norm(x) for x in v] for k, v in (c.get("nearby") or {}).items()},
-                   price_tolerance=float(c.get("price_tolerance", 0.15)), currency=currency)
+                   attributes=c.get("attributes") or [], features=c.get("features") or {}, nearby=near,
+                   price_tolerance=float(c.get("price_tolerance", 0.15)), currency=currency,
+                   family_of={t: f for f, ts in fams.items() for t in ts}, around={k: list(dict.fromkeys(v)) for k, v in around.items()})
 
     def attr(self, name: str) -> Optional[dict]:
         return next((a for a in self.attributes if a.get("name") == name), None)
@@ -108,23 +147,126 @@ class Inv:
         return None
 
 
+# Speed (measured with scripts/simulate_leads.py): every message compares each candidate's title with every type word, several times
+# (matching, the general picture, variety). Compiling those patterns once per vocabulary, and reading each title's types once, is what
+# keeps a search over hundreds of records in milliseconds. Both caches are keyed by the vocabulary's CONTENT, so an edited one is new.
+_PATTERNS: dict[tuple, tuple] = {}
+_TITLE_TYPES: dict[tuple, list] = {}
+
+
+def _table_sig(table: dict) -> tuple:
+    return tuple((k, tuple(ws)) for k, ws in table.items())
+
+
+def _patterns(table: dict) -> tuple[tuple, list]:
+    sig = _table_sig(table)
+    hit = _PATTERNS.get(sig)
+    if hit is None:
+        pairs = sorted(((w, k) for k, ws in table.items() for w in [k, *ws]), key=lambda p: -len(p[0]))
+        if len(_PATTERNS) > 256:
+            _PATTERNS.clear()
+        hit = _PATTERNS[sig] = (sig, [(_word_re(_norm(w)), k) for w, k in pairs if _norm(w)])
+    return hit
+
+
+def _term_spans(t: str, table: dict) -> list[tuple[int, int, str]]:
+    """(start, end, canonical key) of every term of `table` in the NORMALISED text t, longest phrase first, never overlapping."""
+    spans: list[tuple[int, int, str]] = []
+    for rx, k in _patterns(table)[1]:
+        for m in rx.finditer(t):
+            if any(a < m.end() and m.start() < b for a, b, _ in spans):
+                continue
+            spans.append((m.start(), m.end(), k))
+    return spans
+
+
 def find_terms(text: str, table: dict) -> list[str]:
     """Canonical keys of `table` whose words occur in text, longest phrase first (so "semi detached" wins over "detached")."""
-    t, found, spans = _norm(text), [], []
-    pairs = sorted(((w, k) for k, ws in table.items() for w in [k, *ws]), key=lambda p: -len(p[0]))
-    for w, k in pairs:
-        for m in re.finditer(r"(?<![a-z0-9])" + re.escape(_norm(w)) + r"(?![a-z0-9])", t):
-            if any(a < m.end() and m.start() < b for a, b in spans):
-                continue
-            spans.append((m.start(), m.end()))
-            if k not in found:
-                found.append(k)
-    return found
+    return list(dict.fromkeys(k for _, _, k in _term_spans(_norm(text), table)))
+
+
+# ── item types: "semi-detached duplex" is ONE type made of two words, "a flat or a duplex" is two alternatives ─────────────────
+def _type_groups_at(t: str, inv: Inv) -> list[tuple[int, list[str]]]:
+    """(start, group) for the NORMALISED text t. See type_groups_in."""
+    out: list[tuple[int, list[str]]] = []
+    prev_end = None
+    for s, e, k in sorted(_term_spans(t, inv.item_types)):
+        if out and prev_end is not None and re.fullmatch(r"[\s-]*", t[prev_end:s]):
+            if k not in out[-1][1]:
+                out[-1][1].append(k)
+        else:
+            out.append((s, [k]))
+        prev_end = e
+    return out
+
+
+def type_groups_in(text: str, inv: Inv) -> list[list[str]]:
+    """Type words written next to each other describe ONE thing and must ALL hold ("semi-detached duplex" -> [["semi-detached",
+    "duplex"]]); type words apart are alternatives ("a flat or a duplex" -> [["flat"], ["duplex"]])."""
+    return _dedupe_groups([g for _, g in _type_groups_at(_norm(text), inv)])
+
+
+# "no duplex", "not a bungalow", "anything but a terrace", "I don't want a flat", "forget the duplex": said right before the type
+NEG_BEFORE = re.compile(r"(?:\bno|\bnot|\bnot interested in|\bwithout|\bexcept|\bother than|\banything but|\bdon'?t (?:want|like|need)|\bforget(?: about)?|\bexclude|"
+                        r"\bskip|\bdrop|\bno more)\s+(?:(?:an?|the|any)\s+)?(?:[a-z0-9-]+\s+)?$")
+
+
+def _dedupe_groups(groups) -> list[list[str]]:
+    out: list[list[str]] = []
+    for g in groups or []:
+        g = list(dict.fromkeys(x for x in g if x))
+        if g and not any(set(g) == set(o) for o in out):
+            out.append(g)
+    return out
+
+
+def _flat(groups: list[list[str]]) -> list[str]:
+    return list(dict.fromkeys(x for g in groups for x in g))
+
+
+def req_groups(req: dict, key: str = "item_types", gkey: str = "type_groups") -> list[list[str]]:
+    """The wanted (or excluded) type groups. A requirement saved before groups existed, or edited elsewhere, counts each type alone."""
+    flat = list(req.get(key) or [])
+    groups = _dedupe_groups(req.get(gkey))
+    if groups and set(_flat(groups)) == set(flat):
+        return groups
+    return [[x] for x in flat]
+
+
+def types_phrase(groups: list[list[str]]) -> str:
+    return " or ".join(" ".join(g) for g in groups)
+
+
+def set_wanted_types(req: dict, groups: list[list[str]]) -> None:
+    groups = _dedupe_groups(groups)
+    req["type_groups"], req["item_types"] = groups, _flat(groups)
+    # asking for a type again lifts an earlier "no duplex"; "no semi-detached" stays when they now ask for "a duplex"
+    ex = [e for e in req_groups(req, "excluded_types", "excluded_groups") if not any(set(e) <= set(g) for g in groups)]
+    req["excluded_groups"], req["excluded_types"] = ex, sorted(_flat(ex))
+
+
+def listing_types(l: dict, inv: Inv) -> list[str]:
+    """What the record says it is: its type field plus type words in its title ("4-Bed Semi-Detached Duplex" -> semi-detached, duplex),
+    and the full type a website sent ("semi-detached duplex", kept as attributes.type_detail by the website feed)."""
+    detail = (l.get("attributes") or {}).get("type_detail")
+    text = " ".join(x for x in (l.get("title"), detail) if isinstance(x, str))
+    it = l.get("item_type")
+    key = (_patterns(inv.item_types)[0], text, it)
+    found = _TITLE_TYPES.get(key)
+    if found is None:
+        found = list(dict.fromkeys(k for _, _, k in sorted(_term_spans(_norm(text), inv.item_types))))
+        if it and it not in found:
+            found.insert(0, it)
+        if len(_TITLE_TYPES) > 50_000:
+            _TITLE_TYPES.clear()
+        _TITLE_TYPES[key] = found
+    return list(found)
 
 
 # ── requirements ───────────────────────────────────────────────────────────────
 def empty_req() -> dict:
-    return {"category": None, "item_types": [], "locations": [], "max_price_minor": None, "attrs": {}, "features": [], "must": [], "excluded_types": []}
+    return {"category": None, "item_types": [], "type_groups": [], "locations": [], "max_price_minor": None, "attrs": {}, "features": [], "must": [],
+            "excluded_types": [], "excluded_groups": []}
 
 
 def describe_req(req: dict, inv: Inv) -> str:
@@ -132,7 +274,7 @@ def describe_req(req: dict, inv: Inv) -> str:
     if req.get("category"):
         bits.append(req["category"])
     if req.get("item_types"):
-        bits.append(" or ".join(req["item_types"]))
+        bits.append(types_phrase(req_groups(req)))
     for name, cond in (req.get("attrs") or {}).items():
         a = inv.attr(name) or {"label": name}
         label = (a.get("label") or name).lower()
@@ -168,10 +310,62 @@ class Parsed:
     reset: bool = False
     bigger: bool = False
     cheaper: bool = False
+    pick: Optional[str] = None                        # "the Sangotedo one" -> the id of the ONE shown option it describes
+    ambiguous: list = field(default_factory=list)     # ...or the ids of the shown options it could mean (ask which)
+    ref_words: str = ""                               # the words they used for it
+    unknown_place: str = ""                           # an area they named that no listing (and no nearby map) mentions: "Idu"
 
 
-def parse_message(text: str, inv: Inv, locations_vocab: set, req: dict) -> Parsed:
-    """Update `req` IN PLACE from one customer message. Deterministic and conservative: it only acts on words it recognises."""
+# "the Sangotedo one", "the Ikate flat", "the semi-detached duplex", "the one in Ajah", "the one with the pool"
+_REF_WORD = r"(?!(?:the|a|an|that|this|and|or|but|is|are|was|were|not|than|then|if|so)\b)[a-z0-9][a-z0-9'/-]*"
+_REF_GENERIC = r"one|option|listing|property|house|home|place|unit"
+_REF_PREP = r"in|at|on|around|near|from|with|along|by|off"
+_REF_SKIP = {"one", "option", "listing", "property", "house", "home", "place", "unit", "in", "at", "on", "around", "near", "from", "with",
+             "along", "by", "off", "me", "you", "please", "pls", "plz", "other", "again", "there", "here", "just", "really", "very"}
+
+
+def _record_text(l: dict) -> str:
+    return _norm(" ".join(str(x) for x in (l.get("title"), l.get("location"), l.get("city"), l.get("ref"), *(l.get("features") or [])) if x))
+
+
+def refer_to_shown(t: str, inv: Inv, shown: list[dict], vocab: set) -> tuple[Optional[tuple[int, int]], list[dict], str, bool]:
+    """Does the (normalised) message describe ONE of the options the customer was shown, by its area, type, street or a feature?
+    Returns (span of the words used, the options it fits, the words, named by more than its type). Every word that means something
+    (a known area, a type, a word on one of the shown records) must hold for the option; filler ("nice", "big") is ignored.
+    No fit -> (None, [], "", False)."""
+    if not shown:
+        return None, [], "", False
+    tw = {_norm(w) for k, ws in inv.item_types.items() for w in [k, *ws]}
+    type_words = "|".join(re.escape(w) for w in sorted(tw, key=len, reverse=True))
+    nouns = _REF_GENERIC + ("|" + type_words if type_words else "")
+    singular = tw | set(_REF_GENERIC.split("|"))
+    shapes = [r"\b(?:the|that|this)\s+(?:" + _REF_GENERIC + r")\s+(?:" + _REF_PREP + r")\s+(?:the\s+)?((?:" + _REF_WORD + r"\s*){1,4})",
+              r"\b(?:the|that|this)\s+((?:" + _REF_WORD + r"\s+){0,4}(?:" + nouns + r"))(?![a-z0-9])"]
+    texts = {l["id"]: _record_text(l) for l in shown}
+    known_words = {w for txt in texts.values() for w in re.findall(r"[a-z0-9][a-z0-9'/-]*", txt)}
+    known_words |= {w for v in vocab for w in _norm(v).split()}
+    for shape in shapes:
+        for m in re.finditer(shape, t):
+            words = m.group(1).strip()
+            last = words.split()[-1] if words else ""
+            if last.endswith("s") and (last[:-1] in singular or last[:-2] in singular):
+                continue                                         # "the flats", "the duplexes": several things, a search, not one option
+            want_types = set(find_terms(words, inv.item_types))
+            rest = words
+            for s, e, _ in sorted(_term_spans(words, inv.item_types), reverse=True):
+                rest = rest[:s] + " " + rest[e:]
+            must = [w for w in rest.split() if w not in _REF_SKIP and (w in known_words or any(_has_word(x, w) for x in texts.values()))]
+            if not want_types and not must:
+                continue
+            fits = [l for l in shown if want_types <= set(listing_types(l, inv)) and all(_has_word(texts[l["id"]], w) for w in must)]
+            if len(fits) == 1 or (fits and must):            # a type alone that fits several is a new search, not a reference
+                return (m.start(), m.end()), fits, words, bool(must)
+    return None, [], "", False
+
+
+def parse_message(text: str, inv: Inv, locations_vocab: set, req: dict, shown: Optional[list[dict]] = None) -> Parsed:
+    """Update `req` IN PLACE from one customer message. Deterministic and conservative: it only acts on words it recognises.
+    `shown` = the options the customer has in front of them, so "the Sangotedo one" picks one of them instead of becoming a new area."""
     p, t = Parsed(), _norm(text)
     if not t:
         return p
@@ -187,29 +381,50 @@ def parse_message(text: str, inv: Inv, locations_vocab: set, req: dict) -> Parse
         m2 = re.search(r"\b(?:number|no\.?|option|#)\s*([1-9])\b", t)
         if m2:
             p.ordinal = int(m2.group(1))
-    if REJECT.search(t) and (p.ordinal is not None or FOCUS_WORDS.search(t)):
+    # "the Sangotedo one": the words that name a shown option are NOT a new requirement, so they are taken out of what is parsed below
+    tr, named = t, False
+    if p.ordinal is None and not p.reset:
+        span, fits, words, named = refer_to_shown(t, inv, list(shown or []), locations_vocab)
+        if span:
+            p.ref_words = words
+            if len(fits) == 1:
+                p.pick = fits[0]["id"]
+            else:
+                p.ambiguous = [l["id"] for l in fits]
+            tr = t[:span[0]] + " " + t[span[1]:]
+    if REJECT.search(t) and (p.ordinal is not None or p.pick or FOCUS_WORDS.search(t)):
         p.reject = True
-    # "Is it close to Ikoyi?" / "does the second one have parking?" ask ABOUT a record; they don't change what the customer wants
-    ref_q = is_q and (p.ordinal is not None or REF_Q.search(t) is not None)
+    # "Is it close to Ikoyi?" / "does the second one have parking?" / "is the Ikate flat 3 bedrooms?" ask ABOUT a record; they don't change
+    # what the customer wants. A record named only by its type ("do you have the 4 bed version of the flat?") still can.
+    ref_q = is_q and (p.ordinal is not None or (named and (p.pick is not None or bool(p.ambiguous))) or REF_Q.search(t) is not None)
+    search_q = is_q and not ref_q and SEARCH_Q.search(t) is not None and not FOCUS_WORDS.search(t)
     # category
-    cats = find_terms(t, inv.categories)
+    cats = find_terms(tr, inv.categories)
     if len(cats) == 1 and cats[0] != req.get("category") and not ref_q:
         req["category"] = cats[0]; p.changed.append(f"category={cats[0]}")
-    # item types
-    types = find_terms(t, inv.item_types)
-    if types and not p.reject and not ref_q:
-        if REJECT.search(t) and p.ordinal is None:            # "no duplex please"
-            req["excluded_types"] = sorted(set((req.get("excluded_types") or []) + types))
-            req["item_types"] = [x for x in req.get("item_types") or [] if x not in types]
-        elif not is_q or re.search(r"\b(want|looking|need|prefer|interested|rather|instead|actually)\b", t):
-            if set(types) != set(req.get("item_types") or []):
-                req["item_types"] = types; p.changed.append("type=" + "/".join(types))
+    # item types ("semi-detached duplex" must be BOTH; "flat or duplex" is either)
+    at = _type_groups_at(tr, inv)
+    groups = _dedupe_groups([g for _, g in at])
+    if groups and not p.reject and not ref_q:
+        neg = _dedupe_groups([g for s, g in at if NEG_BEFORE.search(tr[:s])])          # "no duplex please", "not a flat, a terrace"
+        if not neg and REJECT.search(t) and p.ordinal is None and not p.reset:
+            neg = groups                                                                  # "drop the duplex idea"
+        pos = [g for g in groups if not any(set(g) == set(n) for n in neg)]
+        if neg:
+            ex = _dedupe_groups([*req_groups(req, "excluded_types", "excluded_groups"), *neg])
+            req["excluded_groups"], req["excluded_types"] = ex, sorted(_flat(ex))
+            keep = [g for g in req_groups(req) if not any(set(e) <= set(g) for e in neg)]
+            req["type_groups"], req["item_types"] = keep, _flat(keep)
+            p.changed.append("not " + "/".join(" ".join(g) for g in neg))
+        if pos and (not is_q or search_q or re.search(r"\b(want|looking|need|prefer|interested|rather|instead|actually)\b", t)):
+            if sorted(sorted(g) for g in pos) != sorted(sorted(g) for g in req_groups(req)):
+                set_wanted_types(req, pos); p.changed.append("type=" + "/".join(" ".join(g) for g in pos))
     # numeric attributes: "3 bed", "three-bedroom", "4br"
     for a in inv.attributes:
         if a.get("type") != "number" or not a.get("words"):
             continue
         words = "|".join(re.escape(_norm(w)) for w in sorted(a["words"], key=len, reverse=True))
-        mm = re.search(r"\b(\d{1,2}|" + "|".join(k for k in NUM_WORDS if k != "a") + r")\s*[- ]?\s*(?:" + words + r")\b", t)
+        mm = re.search(r"\b(\d{1,2}|" + "|".join(k for k in NUM_WORDS if k != "a") + r")\s*[- ]?\s*(?:" + words + r")\b", tr)
         if mm:
             v = float(mm.group(1)) if mm.group(1).isdigit() else float(NUM_WORDS[mm.group(1)])
             cur = (req.get("attrs") or {}).get(a["name"], {}).get("value")
@@ -228,22 +443,28 @@ def parse_message(text: str, inv: Inv, locations_vocab: set, req: dict) -> Parse
             if minor != req.get("max_price_minor"):
                 req["max_price_minor"] = minor; p.changed.append(f"budget={amount}")
     # locations (known vocabulary only: the tenant's own listing areas + configured nearby map)
-    locs = [l for l in sorted(locations_vocab, key=len, reverse=True) if _has_word(t, l)]
+    locs = [l for l in sorted(locations_vocab, key=len, reverse=True) if _has_word(tr, l)]
     kept: list[str] = []
     for l in locs:                                            # "lekki phase 1" makes the bare "lekki" inside it redundant
         if not any(l != k and _has_word(k, l) for k in kept):
             kept.append(l)
+    if not kept and not ref_q:
+        searching = bool(groups or cats or MONEY_CUE.search(text or "") or SEARCH_Q.search(t) or re.search(r"\b(what|how) about\b", t))
+        place = unknown_place(text, inv, locations_vocab, searching=searching)
+        if place:                                             # nothing is listed there; matching other areas as EXACT would be untrue
+            p.unknown_place = place
+            kept = [_norm(place)]
     if kept and not p.reject and not ref_q:
-        if any(w in t for w in (" or ", " and ", "also", "as well")) and req.get("locations") and not re.search(r"\b(instead|rather|actually|what about|how about)\b", t):
+        if any(w in tr for w in (" or ", " and ", "also", "as well")) and req.get("locations") and not re.search(r"\b(instead|rather|actually|what about|how about)\b", t):
             new = list(dict.fromkeys([*(req.get("locations") or []), *kept]))
         else:
             new = kept
         if new != req.get("locations"):
             req["locations"] = new; p.changed.append("area=" + "/".join(new))
     # features + attribute questions
-    feats = find_terms(t, inv.features)
-    attr_hits = [a["name"] for a in inv.public_attrs() if a.get("type") != "number" and any(_has_word(t, _norm(w)) for w in a.get("words") or [])]
-    if is_q:
+    feats = find_terms(tr, inv.features)
+    attr_hits = [a["name"] for a in inv.public_attrs() if a.get("type") != "number" and any(_has_word(tr, _norm(w)) for w in a.get("words") or [])]
+    if is_q and not search_q:
         p.asked_attrs = list(dict.fromkeys(attr_hits + feats))
     elif feats and not p.reject:
         cur = list(req.get("features") or [])
@@ -252,9 +473,38 @@ def parse_message(text: str, inv: Inv, locations_vocab: set, req: dict) -> Parse
             req["features"] = cur + add; p.changed.append("features+=" + ",".join(add))
         if MUST.search(t):
             req["must"] = sorted(set((req.get("must") or []) + [f"feature:{f}" for f in feats]))
-    if is_q and (FOCUS_WORDS.search(t) or p.ordinal is not None or p.asked_attrs or re.search(r"\b(how much|price|cost|inspect|view|visit|see it)\b", t)):
+    if is_q and (FOCUS_WORDS.search(t) or p.ordinal is not None or p.pick or p.asked_attrs or re.search(r"\b(how much|price|cost|inspect|view|visit|see it)\b", t)):
         p.about_focus = True
     return p
+
+
+def unknown_place(text: str, inv: Inv, vocab: set, *, searching: bool = False) -> str:
+    """A place name after in/at/around/for... that is in no listing, no nearby map and none of the inventory's own words.
+    Conservative on purpose: "for Idu" / "in Dei-Dei" yes; "for Sale", "in January", "for my Wife", no. Lowercase ("in mpape, under 50m") only
+    when the message is a search (`searching`), as one word that closes the phrase, and never a word on LOWER_NOT_PLACES or ending in -ing."""
+    known = {_norm(w) for table in (inv.categories, inv.item_types, inv.features) for k, ws in table.items() for w in (k, *ws)}
+    known |= {_norm(w) for a in inv.attributes for w in (a.get("words") or [])}
+
+    def unknown(phrase: str) -> bool:
+        n = _norm(phrase)
+        words = n.split()
+        if not words or len(n) < 3 or len(n) > 30 or words[0] in NOT_PLACES or n in NOT_PLACES:
+            return False
+        if any(w in known or w in NOT_PLACES for w in words) or n in known:
+            return False
+        return not any(_has_word(n, v) or _has_word(v, n) for v in vocab)
+
+    for m in PLACE_PHRASE.finditer(text or ""):
+        phrase = m.group(1).strip(" -'’")
+        if unknown(phrase):
+            return phrase
+    if searching:
+        for m in LOWER_PLACE.finditer(text or ""):
+            word = m.group(1).strip("'’")
+            if word in LOWER_NOT_PLACES or word.endswith("ing") or not unknown(word):
+                continue
+            return "-".join(p.capitalize() for p in word.split("-"))          # "dei-dei" -> "Dei-Dei", as the agency would write it
+    return ""
 
 
 # ── matching ───────────────────────────────────────────────────────────────────
@@ -270,6 +520,19 @@ class Match:
 
 def _loc_text(l: dict) -> str:
     return _norm(f"{l.get('location') or ''} {l.get('city') or ''}")
+
+
+_NOT_IN = re.compile(r"\b(?:near|close to|next to|off|opposite|beside|behind|around|by|before|after|minutes? from|mins? from|from)\s*$")
+
+
+def _title_places(l: dict, area: str) -> bool:
+    """The title names the area ("4-Bed Semi-Detached Duplex, Sangotedo" is in Sangotedo even when the area field says Ajah), but
+    not when the title only says it is NEAR it ("3 bed near Lekki", "off Admiralty Road")."""
+    title = _norm(l.get("title"))
+    for m in re.finditer(r"(?<![a-z0-9])" + re.escape(area) + r"(?![a-z0-9])", title):
+        if not _NOT_IN.search(title[: m.start()]):
+            return True
+    return False
 
 
 def evaluate(l: dict, req: dict, inv: Inv) -> Match:
@@ -292,12 +555,13 @@ def evaluate(l: dict, req: dict, inv: Inv) -> Match:
             pct = round((price - mx) * 100 / mx)
             m.diffs.append(f"{fmt_money(price, inv.currency)} is about {max(pct, 1)}% above the {fmt_money(mx, inv.currency)} budget")
         else:
-            m.score += 1 - (price / mx) * 0.2
+            # within budget: best near the top of it (a ₦45m home for a ₦50m budget beats a ₦10m one of another class), never zero
+            m.score += 1 - abs(price / mx - 0.85) * 0.5
     # location
     locs = req.get("locations") or []
     if locs:
         lt = _loc_text(l)
-        if any(_has_word(lt, x) for x in locs):
+        if any(_has_word(lt, x) or _title_places(l, x) for x in locs):
             m.score += 2
         else:
             near = next((x for x in locs for n in inv.nearby.get(x, []) if _has_word(lt, n)), None)
@@ -305,12 +569,26 @@ def evaluate(l: dict, req: dict, inv: Inv) -> Match:
                 m.diffs.append(f"it's in {(l.get('location') or l.get('city') or '').strip()}, close to {near.title()} rather than in it")
             else:
                 m.level = "none"; return m
-    # type
-    types = req.get("item_types") or []
-    if l.get("item_type") in (req.get("excluded_types") or []):
+    # type: every word of ONE wanted group must hold ("semi-detached duplex" is not met by a plain or a fully detached duplex)
+    have_l = listing_types(l, inv)
+    have = set(have_l)
+    if have and any(set(e) <= have for e in req_groups(req, "excluded_types", "excluded_groups")):
         m.level = "none"; return m
-    if types and l.get("item_type") and l["item_type"] not in types:
-        m.diffs.append(f"it's a {l['item_type']}, not a {' or '.join(types)}")
+    want = req_groups(req)
+    if want and not any(set(g) <= have for g in want):
+        if inv.family_of and have:                             # a house is not a near miss for a plot of land, nor a shop for a home
+            wf = {inv.family_of[t] for g in want for t in g if t in inv.family_of}
+            hf = {inv.family_of[t] for t in have if t in inv.family_of}
+            if wf and hf and not (wf & hf):
+                m.level = "none"; return m
+        best = max(want, key=lambda g: len(set(g) & have))
+        m.score += 0.5 * len(set(best) & have) / len(best)     # a detached duplex is nearer a semi-detached duplex than a flat is
+        if not have:
+            m.diffs.append(f"its listing doesn't say whether it's a {types_phrase(want)}")
+        elif set(best) & have and not (have - set(best)):     # only a qualifier is missing: "listed as a duplex; it doesn't say semi-detached"
+            m.diffs.append(f"listed as a {' '.join(have_l)}; it doesn't say {' '.join(x for x in best if x not in have)}")
+        else:
+            m.diffs.append(f"it's a {' '.join(have_l)}, not a {types_phrase(want)}")
     # configured attributes
     attrs = l.get("attributes") or {}
     for name, cond in (req.get("attrs") or {}).items():
@@ -345,15 +623,70 @@ def evaluate(l: dict, req: dict, inv: Inv) -> Match:
         else:
             (m.has_nice if present else m.missing_nice).append(f)
     m.score += len(m.has_nice) * 0.3
-    if m.diffs:
+    if len(m.diffs) > 2:
+        m.level = "none"                                       # three things off is not "close": it belongs in the general picture, if anywhere
+    elif m.diffs:
         m.level = "close"
     return m
 
 
+SAFE_AREA = re.compile(r"^[a-z0-9][a-z0-9 -]{1,40}$")
+
+
+def area_filter(terms) -> Optional[str]:
+    """A PostgREST or-filter for records whose location, city or title mentions one of these areas: a SUPERSET of what evaluate() accepts
+    (it decides), so a search reads one area and its neighbours instead of the whole catalogue. None when a term can't go into a filter
+    safely: then nothing is pre-filtered (slower, never wrong)."""
+    terms = list(dict.fromkeys(t for t in terms if t))
+    if not terms or len(terms) > 30 or not all(SAFE_AREA.match(t) for t in terms):
+        return None
+    return ",".join(f"{c}.ilike.*{t.replace(' ', '*')}*" for t in terms for c in ("location", "city", "title"))
+
+
+def implied_category(req: dict, pool: list[dict], inv: Inv) -> tuple[Optional[str], str]:
+    """Buy or rent, when they haven't said: the ONE category the kind they want is listed in ("land" is only ever for sale here), or the one
+    their budget makes sense in (₦50m is no yearly rent for a flat in Kuje, and well within its sale prices). (category, why) or (None, "").
+    Only ever a working assumption for the search: it is not saved as what they want, and the assistant is told to confirm it."""
+    if req.get("category") or len(inv.categories) < 2:
+        return None, ""
+    want = req_groups(req)
+    of_kind = [l for l in pool if l.get("category") and l.get("status", "available") == "available"
+               and (not want or any(set(g) <= set(listing_types(l, inv)) for g in want))]
+    locs = req.get("locations") or []
+    here = [l for l in of_kind if any(_has_word(_loc_text(l), x) or _title_places(l, x) for x in locs)] if locs else []
+    ls = here or of_kind
+    cats = sorted({l["category"] for l in ls})
+    what = types_phrase(want) if want else inv.noun
+    if len(cats) == 1 and want:
+        return cats[0], f"{what} is only listed for {cats[0]}"
+    mx = req.get("max_price_minor")
+    if not mx or len(cats) < 2:
+        return None, ""
+    plausible = []
+    for c in cats:
+        prices = sorted(l["price_minor"] for l in ls if l["category"] == c and l.get("price_minor"))
+        if prices:
+            lo, hi = prices[len(prices) // 10], prices[(len(prices) * 9) // 10]
+            if lo / 4 <= mx <= hi * 4:                          # within a factor of four of that market's usual prices
+                plausible.append(c)
+    if len(plausible) == 1:
+        return plausible[0], f"a budget of {fmt_money(mx, inv.currency)} fits {plausible[0]} prices for {what}, not {' or '.join(c for c in cats if c != plausible[0])}"
+    return None, ""
+
+
+def quality(l: dict) -> float:
+    """Tie-breakers between equally good fits: a record with photos and a description makes the better first impression."""
+    media = any(isinstance(x, dict) and x.get("url") for x in l.get("media") or [])
+    return (0.3 if media else 0.0) + (0.1 if (l.get("description") or "").strip() else 0.0)
+
+
 def rank(listings: list[dict], req: dict, inv: Inv, rejected: set) -> list[Match]:
+    """Exact before close; fewer differences first; then fit (budget use, area, size, nice-to-haves) plus presentation; then the most recently
+    updated (a record touched last week is likelier still on the market than one untouched for a year)."""
     out = [evaluate(l, req, inv) for l in listings if l.get("id") not in rejected]
     out = [m for m in out if m.level != "none"]
-    out.sort(key=lambda m: (0 if m.level == "exact" else 1, len(m.diffs), -m.score, -(datetime.fromisoformat(m.listing["updated_at"]).timestamp() if m.listing.get("updated_at") else 0)))
+    out.sort(key=lambda m: (0 if m.level == "exact" else 1, len(m.diffs), -(m.score + quality(m.listing)),
+                            -(datetime.fromisoformat(m.listing["updated_at"]).timestamp() if m.listing.get("updated_at") else 0)))
     return out
 
 
@@ -402,13 +735,13 @@ def card_text(l: dict, inv: Inv, match: Optional[Match] = None) -> str:
 def context_line(ref: str, m: Match, inv: Inv) -> str:
     l = m.listing
     where = ", ".join(x for x in (l.get("location"), l.get("city")) if x)
-    facts = "; ".join(public_facts(l, inv))
-    desc = (l.get("description") or "").strip().replace("\n", " ")[:220]
+    facts = guards.record_text("; ".join(public_facts(l, inv)), 400)
+    desc = guards.record_text(l.get("description") or "", 220)
     kind = " ".join(x for x in (l.get("item_type"), f"for {l['category']}" if l.get("category") else None) if x)
-    media = len(l.get("media") or [])
+    media = sum(1 for x in l.get("media") or [] if isinstance(x, dict) and x.get("url"))
     verdict = ("EXACT MATCH for every must-have" if m.level == "exact" else "CLOSE, NOT EXACT — " + "; ".join(m.diffs))
     extra = (f" Nice-to-haves it has: {', '.join(m.has_nice)}." if m.has_nice else "") + (f" Nice-to-haves NOT on file: {', '.join(m.missing_nice)}." if m.missing_nice else "")
-    return (f"[{ref}] {l['title']} — {kind or inv.noun}, {where or 'area not stated'} — {price_text(l, inv.currency)}. {verdict}.{extra}"
+    return (f"[{ref}] {guards.record_text(l['title'], 200)} — {kind or inv.noun}, {where or 'area not stated'} — {price_text(l, inv.currency)}. {verdict}.{extra}"
             f" Facts: {facts or 'none beyond the above'}. {desc} [{media} photo/video file(s) on file]")
 
 
@@ -484,14 +817,27 @@ class ListingsCapability(Capability):
         rows = (await turn.db.table("listings").select("*").in_("id", ids).execute()).data or []
         return {r["id"]: r for r in rows}
 
-    async def _candidates(self, turn, req: dict) -> list[dict]:
+    @property
+    def cap(self) -> int:
+        return int(self.config.get("max_candidates", 1000))
+
+    async def _candidates(self, turn, req: dict, *, any_price: bool = False, in_area: bool = True) -> list[dict]:
+        """Available records of the wanted category. Within budget (+ tolerance) for the match list; at ANY price for the overview of
+        what else there is (see recommend.py), which is only read when nothing fits exactly. When they named areas, only records that
+        mention those areas or the ones next to them are read (in_area=False: all areas, for "the same thing elsewhere"). The lead
+        simulation showed why: with 1,800 listings the newest 1,000 of a category left matches in the asked-for area unread."""
         inv = self.inv
         q = turn.db.table("listings").select("*").eq("status", "available")
         if req.get("category"):
             q = q.eq("category", req["category"])
-        if req.get("max_price_minor"):
+        if req.get("max_price_minor") and not any_price:
             q = q.lte("price_minor", int(req["max_price_minor"] * (1 + inv.price_tolerance)))
-        return (await q.order("updated_at", desc=True).limit(int(self.config.get("max_candidates", 1000))).execute()).data or []
+        locs = req.get("locations") or []
+        if in_area and locs:
+            f = area_filter([*locs, *(n for x in locs for n in inv.nearby.get(x, [])), *(n for x in locs for n in inv.around.get(x, []))])
+            if f:
+                q = q.or_(f)
+        return (await q.order("updated_at", desc=True).limit(self.cap).execute()).data or []
 
     def _sync_from_slots(self, turn, req: dict, mem: dict) -> None:
         """A budget / area / purpose the model recorded with record_slots (and the parser missed) still reaches the requirements."""
@@ -551,14 +897,18 @@ class ListingsCapability(Capability):
         try:
             vocab = await self._vocab(turn)
             self._sync_from_slots(turn, req, mem)
-            p = parse_message(turn.text, inv, vocab, req)
             shown_rows = await self._by_ids(turn, [*mem.get("shown", []), mem.get("focus")])
             shown = [shown_rows[i] for i in mem.get("shown", []) if i in shown_rows]
-            # resolve "the second one" / "that one"
+            p = parse_message(turn.text, inv, vocab, req, shown=[*shown, *(r for i, r in shown_rows.items() if i not in mem.get("shown", []))])
+            # resolve "the second one" / "the Sangotedo one" / "that one"
             target = None
             if p.ordinal is not None and shown:
                 idx = len(shown) - 1 if p.ordinal == -1 else p.ordinal - 1
                 target = shown[idx] if 0 <= idx < len(shown) else None
+            elif p.pick and p.pick in shown_rows:
+                target = shown_rows[p.pick]
+            elif p.ambiguous:
+                target = None                                   # "the Ajah one" with two in Ajah: ask which, never guess
             elif mem.get("focus") in shown_rows:
                 target = shown_rows[mem["focus"]]
             elif len(shown) == 1:
@@ -568,9 +918,10 @@ class ListingsCapability(Capability):
                 if mem.get("focus") == target["id"]:
                     mem["focus"] = None
                 target = None
-            elif target and (p.ordinal is not None or p.about_focus):
+            elif target and (p.ordinal is not None or p.pick or p.about_focus):
                 mem["focus"] = target["id"]
-            focus = shown_rows.get(mem.get("focus")) if mem.get("focus") else None
+            # while "the Ajah one" could mean two options, none of them is "being discussed" (the model must ask, not carry on with the old one)
+            focus = shown_rows.get(mem.get("focus")) if mem.get("focus") and not p.ambiguous else None
             # relative changes need a reference point: the property under discussion, else the current requirement
             if p.bigger:
                 num = next((a for a in inv.attributes if a.get("type") == "number" and a.get("match") == "min" and a.get("words")), None)
@@ -583,21 +934,60 @@ class ListingsCapability(Capability):
                 if ref_price:
                     req["max_price_minor"] = int(ref_price * 0.9); p.changed.append("budget lowered")
             await self._sync_to_slots(turn, req, mem)
-            matches = rank(await self._candidates(turn, req), req, inv, set(mem.get("rejected") or [])) if has_criteria(req) else []
+            # buy or rent not said: search the one market the kind (or the budget) points to, and say so (never saved as what they want)
+            eff, implied, why, pool_all = req, None, "", None
+            if has_criteria(req) and not req.get("category") and len(inv.categories) > 1:
+                pool_all = await self._candidates(turn, req, any_price=True)              # the area (and next to it) at any price
+                implied, why = implied_category(req, pool_all, inv)
+                if implied:
+                    eff = {**req, "category": implied}
+            cands = await self._candidates(turn, eff) if has_criteria(req) else []
+            partial = len(cands) >= self.cap                    # more records fit the filters than were read: counts are "at least"
+            matches = rank(cands, eff, inv, set(mem.get("rejected") or [])) if has_criteria(req) else []
         except Exception as e:
             await turn.events.warn("LISTINGS_LOOKUP_FAILED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, error=str(e)[:200])
             return (f"{inv.noun.upper()} SEARCH: unavailable right now — do not describe, price or promise any {inv.noun}; "
                     "say you'll check and get back to them, or offer to have a person follow up.")
         turn.scratch["listing_state"] = {"req": req, "mem": mem, "changed": p.changed}
+        from hooze.capabilities import recommend          # it builds on this module
         exact = [m for m in matches if m.level == "exact"]
         close = [m for m in matches if m.level == "close"]
-        top = (exact[:4] + close[: max(2, 5 - len(exact[:4]))])[:5]
+        shown_exact = recommend.pick_varied(exact, 4, inv)    # out of many, four that differ from each other (the best one always first)
+        top = (shown_exact + close[: max(2, 5 - len(shown_exact))])[:5]
+        instead: list[str] = []
+        if has_criteria(req) and not exact:
+            try:                                              # a general picture of what IS there; a failure here never costs the match list
+                if pool_all is not None:
+                    pool = [l for l in pool_all if not implied or l.get("category") == implied]
+                else:
+                    pool = cands if not req.get("max_price_minor") else await self._candidates(turn, eff, any_price=True)
+                away_partial = False
+                if eff.get("locations"):                          # "the same thing within budget, elsewhere" needs the other areas too
+                    away = await self._candidates(turn, eff, in_area=False)
+                    away_partial = len(away) >= self.cap
+                    seen = {l["id"] for l in pool}
+                    pool = pool + [l for l in away if l["id"] not in seen]
+                instead = recommend.no_match_block(pool, eff, inv, rejected=set(mem.get("rejected") or []), describe=describe_req,
+                                                   partial=away_partial)
+            except Exception as e:
+                await turn.events.warn("LISTINGS_OVERVIEW_FAILED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, error=str(e)[:200])
         refs: dict[str, dict] = {}
         verdicts: dict[str, Match] = {}
         lines = [f"{inv.noun.upper()} SEARCH (from the agency's live inventory; ONLY these records exist for you — never describe, price or promise anything else):"]
         lines.append("CUSTOMER WANTS: " + (describe_req(req, inv) or "nothing specific yet — find out what they need (one question at a time)."))
         if p.changed:
             lines.append("Updated from their latest message: " + ", ".join(p.changed) + ".")
+        if implied:
+            # "land is only listed for sale": there is nothing to ask (the live run asked "are you looking to buy the land?" anyway).
+            # A budget-based guess can still be wrong, so that one may be checked in passing.
+            settled = f" is only listed for {implied}" in why
+            lines.append(f"NOT SAID which of {' / '.join(inv.categories)}: searched {implied.upper()} only, because {why}. "
+                         + (f"Nothing to check: don't ask whether it's {' or '.join(inv.categories)}." if settled
+                            else "If it matters, check it lightly as you answer; don't hold the answer back for it."))
+        if p.unknown_place:
+            lines.append(f"AREA WITH NO RECORDS: they asked for \"{guards.record_text(p.unknown_place, 40)}\", and no {inv.noun} on file is there (it may not be "
+                         "covered, or be spelled differently). Say so plainly, never suggest you have something there, and offer the picture below. "
+                         "You don't know where it is or what is near it: call the areas below \"other areas\", never \"nearby\".")
         n = 0
         def add(m: Match) -> str:
             nonlocal n
@@ -610,25 +1000,31 @@ class ListingsCapability(Capability):
             return r
         if has_criteria(req):
             if top:
-                lines.append(f"MATCHES ({len(exact)} exact, {len(close)} close):")
+                lines.append(f"MATCHES ({'at least ' if partial else ''}{len(exact)} exact, {len(close)} close):")
+                summary = recommend.many_summary(exact, inv, partial=partial)
+                if summary:
+                    lines.append(summary)
                 for m in top:
                     lines.append(context_line(add(m), m, inv))
+                if not exact and instead:
+                    lines.append("No EXACT match. If one CLOSE option above differs only a little, you may name it as the nearest option; "
+                                 "otherwise lead with the general picture below.")
             else:
-                lines.append(f"MATCHES: none. No available {inv.noun} meets these requirements. Say so plainly. Offer to widen ONE thing "
-                             "(nearby area, budget, type, size) and ask which they'd accept — do not invent options.")
+                lines.append(f"MATCHES: none. No available {inv.noun} meets these requirements — do not invent options.")
+            lines += instead
         if shown:
             lines.append("LAST OPTIONS SHOWN TO THE CUSTOMER, in order (\"the first one\" = 1):")
             for i, l in enumerate(shown, 1):
                 m = evaluate(l, req, inv) if l.get("status") == "available" else Match(l, "none")
                 r = add(m)
                 status = "" if l.get("status") == "available" else f" — NO LONGER AVAILABLE ({l.get('status')}): tell them, don't offer it"
-                lines.append(f"  {i}) [{r}] {l['title']} — {price_text(l, inv.currency)}{status}" + (" [REJECTED by the customer]" if l["id"] in (mem.get("rejected") or []) else ""))
+                lines.append(f"  {i}) [{r}] {guards.record_text(l['title'], 200)} — {price_text(l, inv.currency)}{status}" + (" [REJECTED by the customer]" if l["id"] in (mem.get("rejected") or []) else ""))
         if focus:
             m = evaluate(focus, req, inv) if focus.get("status") == "available" else Match(focus, "none")
             r = add(m)
-            lines.append(f"BEING DISCUSSED NOW: [{r}] {focus['title']} — {price_text(focus, inv.currency)}. "
+            lines.append(f"BEING DISCUSSED NOW: [{r}] {guards.record_text(focus['title'], 200)} — {price_text(focus, inv.currency)}. "
                          + ("" if focus.get("status") == "available" else f"It is NO LONGER AVAILABLE ({focus.get('status')}) — say so and offer the closest alternatives. "))
-            lines.append("  On file: " + ("; ".join(public_facts(focus, inv)) or "no extra details") + ". " + (focus.get("description") or "")[:400].replace("\n", " "))
+            lines.append("  On file: " + (guards.record_text("; ".join(public_facts(focus, inv)), 400) or "no extra details") + ". " + guards.record_text(focus.get("description") or "", 400))
             for name in p.asked_attrs:
                 a = inv.attr(name)
                 val = ((focus.get("attributes") or {}).get(name)) if a else None
@@ -639,6 +1035,14 @@ class ListingsCapability(Capability):
                     lines.append(f"  They asked about {name}: " + ("listed as a feature." if on else "NOT on file — say you'll confirm with the team; never guess."))
                 else:
                     lines.append(f"  They asked about {(a or {}).get('label') or name}: NOT on file — say you'll confirm with the team; never guess.")
+        if p.ambiguous:
+            fits = []
+            for i in p.ambiguous:
+                l = shown_rows.get(i)
+                if l:
+                    fits.append(f"[{add(evaluate(l, req, inv) if l.get('status') == 'available' else Match(l, 'none'))}] {guards.record_text(l['title'], 120)}")
+            lines.append(f"WHICH ONE? They said \"the {guards.record_text(p.ref_words, 60)}\", which fits more than one option they were shown: "
+                         + "; ".join(fits) + ". Ask which one they mean, by its title. Don't pick one for them.")
         lines.append("RULES: Present EXACT matches as matches. A CLOSE one is never 'a match' or 'perfect': name exactly how it differs and ask if they'd "
                      "consider it. To show photos/details propose share_listing with its ref. When they change what they want, propose update_requirements. "
                      "When they turn one down, propose reject_listing. When you list options, write each title exactly as shown. Book a viewing only for an available record.")
@@ -665,9 +1069,9 @@ class ListingsCapability(Capability):
             st = turn.scratch.get("listing_state") or self._mem(turn)
             m = evaluate(fresh, st["req"], inv)
             await turn.out.text(card_text(fresh, inv, m), meta={"kind": "listing_card", "listing_id": fresh["id"]}, typing=False)
-            for med in (fresh.get("media") or [])[: int(self.config.get("max_media", 4))]:
-                if isinstance(med, dict) and med.get("url"):
-                    await turn.out.media(med["url"], med.get("type", "image"))
+            sendable = [m for m in fresh.get("media") or [] if isinstance(m, dict) and m.get("url")]    # a website photo that couldn't be copied has no link
+            for med in sendable[: int(self.config.get("max_media", 4))]:
+                await turn.out.media(med["url"], med.get("type", "image"))
             await turn.events.info("LISTING_SHARED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, ref_type="listing", ref_id=fresh["id"], level=m.level)
             turn.scratch.setdefault("listings_shared", []).append(fresh["id"])
             return ToolResult(data={"listing_id": fresh["id"], "title": fresh["title"], "level": m.level})
@@ -691,14 +1095,19 @@ class ListingsCapability(Capability):
                     req["category" if k == "category" else "max_price_minor"] = None; changed.append(f"cleared {k}")
                 elif k in ("item_types", "locations", "features"):
                     req[k] = []; changed.append(f"cleared {k}")
+                    if k == "item_types":
+                        req["type_groups"] = []
                 elif k in (req.get("attrs") or {}):
                     req["attrs"].pop(k); changed.append(f"cleared {k}")
             if args.category:
                 c = inv.canon(inv.categories, args.category)
                 (req.__setitem__("category", c), changed.append(f"category={c}")) if c else rejected.append("category")
             if args.item_types is not None:
-                ts = [t for t in (inv.canon(inv.item_types, x) for x in args.item_types) if t]
-                req["item_types"] = ts; changed.append("type=" + "/".join(ts) if ts else "any type")
+                # each entry is one alternative; "semi-detached duplex" is one alternative that must match in full
+                groups = [g for x in args.item_types for g in type_groups_in(x, inv)]
+                rejected += [x for x in args.item_types if not type_groups_in(x, inv)]
+                set_wanted_types(req, groups)
+                changed.append("type=" + "/".join(" ".join(g) for g in req["type_groups"]) if req["type_groups"] else "any type")
             if args.locations is not None:
                 locs = [_norm(x) for x in args.locations if _norm(x) and _norm(x) not in ANY_WORDS]
                 req["locations"] = locs; changed.append("area=" + ("/".join(locs) or "any"))

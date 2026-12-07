@@ -15,6 +15,7 @@ import PaymentsTab from "./PaymentsTab";
 import SettingsTab from "./SettingsTab";
 import TestChatTab from "./TestChatTab";
 import PortalTab from "./PortalTab";
+import { live } from "../lib/poll";
 
 const route = getRouteApi("/clients/$tenantId");
 
@@ -22,11 +23,11 @@ export default function ClientPage() {
   const { tenantId } = route.useParams();
   const { tab } = route.useSearch();
   const nav = useNavigate();
-  const q = useQuery({ queryKey: ["tenant", tenantId], queryFn: () => api.tenant(tenantId), refetchInterval: 20000 });
-  const stats = useQuery({ queryKey: ["stats", tenantId], queryFn: () => api.stats(tenantId), refetchInterval: 15000 });
+  const q = useQuery({ queryKey: ["tenant", tenantId], queryFn: () => api.tenant(tenantId), ...live(20000) });
+  const stats = useQuery({ queryKey: ["stats", tenantId], queryFn: () => api.stats(tenantId), ...live(15000) });
 
   const mode = q.data?.active_config?.config.communication.mode ?? "full_auto";
-  const drafts = useQuery({ queryKey: ["drafts", tenantId], queryFn: () => api.drafts(tenantId), refetchInterval: 15000, enabled: mode === "assist" });
+  const drafts = useQuery({ queryKey: ["drafts", tenantId], queryFn: () => api.drafts(tenantId), ...live(15000), enabled: mode === "assist" });
   const goal = q.data?.active_config?.config.sales_process.goal;
   const hasBooking = !!q.data?.active_config && (goal === "consult_and_book" || q.data.active_config.config.booking.enabled);
   const tabs = useMemo(() => {

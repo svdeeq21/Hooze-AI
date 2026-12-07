@@ -15,6 +15,9 @@ import json, uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from hooze.kernel.db import fetch_all
+from hooze.portal.service import table_missing
+
 
 def _parse(ts: Optional[str]) -> Optional[datetime]:
     if not ts:
@@ -31,13 +34,21 @@ def _valid_tenant(tenant_id: str) -> str:
 
 
 async def live_references(db) -> Optional[str]:
-    """One big string holding everything that can point at an uploaded file, or None if there is no active config to trust."""
+    """One big string holding everything that can point at an uploaded file, or None if there is no active config to trust.
+    Every row is read, page by page: an unpaged read stops at 1,000 rows, and a photo used by row 1,001 would look unused and be deleted.
+    Listings count too (their photos include the copies the website feed stores)."""
     cfg = (await db.table("tenant_configs").select("*").eq("status", "active").execute()).data or []
     if not cfg:
         return None
-    products = (await db.table("products").select("media").execute()).data or []
-    knowledge = (await db.table("knowledge_items").select("media").execute()).data or []
-    return json.dumps([cfg, products, knowledge], default=str)
+    products = await fetch_all(lambda: db.table("products").select("id, media").order("id"))
+    knowledge = await fetch_all(lambda: db.table("knowledge_items").select("id, media").order("id"))
+    try:
+        listings = await fetch_all(lambda: db.table("listings").select("id, media").order("id"))
+    except Exception as e:
+        if not table_missing(e):
+            raise
+        listings = []                                     # migration 0011 not applied: there are no listings to protect
+    return json.dumps([cfg, products, knowledge, listings], default=str)
 
 
 async def sweep_tenant(pdb, storage, tenant_id: str, *, now: datetime, min_age_hours: int = 24, dry_run: bool = False, max_delete: int = 200) -> dict:
@@ -72,10 +83,13 @@ async def sweep_tenant(pdb, storage, tenant_id: str, *, now: datetime, min_age_h
 
 
 async def purge_tenant(storage, tenant_id: str) -> int:
-    """Delete EVERY file in the tenant's folder (the client is being removed)."""
+    """Delete EVERY file in the tenant's folder, public and private (the client is being removed)."""
     tid = _valid_tenant(tenant_id)
-    paths = [f["path"] for f in await storage.list_files(tid) if f["path"].startswith(tid + "/")]
-    return await storage.delete(paths)
+    n = 0
+    for private in (False, True):
+        paths = [f["path"] for f in await storage.list_files(tid, private=private) if f["path"].startswith(tid + "/")]
+        n += await storage.delete(paths, private=private)
+    return n
 
 
 async def sweep_after_save(c, tenant_id: str) -> None:
