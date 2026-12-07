@@ -22,7 +22,7 @@ from typing import Any, Optional
 from pydantic import BaseModel
 
 from hooze.capabilities.base import Capability, register
-from hooze.kernel.db import first
+from hooze.kernel.db import fetch_all, first
 from hooze.runtime import guards
 from hooze.runtime.actions import Tool
 from hooze.runtime.models import ToolResult
@@ -52,7 +52,7 @@ class KnowledgeDoc:
 
 async def sync_documents(db, embedder, docs: list[KnowledgeDoc], *, source: str, concurrency: int = 10, recipe: str = "") -> dict:
     """Idempotent hash-diff sync. Only new/changed docs are embedded; docs missing from the feed are deactivated."""
-    existing = {r["external_id"]: r for r in ((await db.table("knowledge_items").select("*").eq("source", source).execute()).data or [])}
+    existing = {r["external_id"]: r for r in await fetch_all(lambda: db.table("knowledge_items").select("id, external_id, content_hash, is_active").eq("source", source).order("id"))}
     sem, stats = asyncio.Semaphore(concurrency), {"created": 0, "updated": 0, "unchanged": 0, "deactivated": 0, "failed": 0}
 
     async def one(d: KnowledgeDoc):
@@ -85,17 +85,36 @@ class _Share(BaseModel):
     ref: str
 
 
+INTERNAL_KEY = re.compile(r"(^_|internal|\bnotes?\b|commission|landlord|owner'?s? (phone|contact|number)|cost price|margin|private|staff only|"
+                          r"agent'?s? (phone|number|contact)|caretaker|vendor (phone|contact)|do not share|confidential)", re.I)
+
+
+def is_internal_key(key: str) -> bool:
+    """Details a business keeps for itself (notes, commission, landlord contacts ...). They are never shown to customers (audit HZ-003)."""
+    return bool(INTERNAL_KEY.search(str(key or "").replace("_", " ")))
+
+
+_INTERNAL_SEGMENT = re.compile(r"(?:(?<=^)|(?<=[\s.;]))([A-Z_a-z][\w ']{0,40}?):\s(.*?)(?=(?:\s[A-Z_a-z][\w ']{0,40}?:\s)|$)", re.S)
+
+
+def strip_internal(text: str) -> str:
+    """Remove "Internal notes: ...", "Commission: 10%" segments from a record's text (records compiled before the allow-list existed)."""
+    return _INTERNAL_SEGMENT.sub(lambda m: "" if is_internal_key(m.group(1)) else m.group(0), text or "").strip()
+
+
 def render_card(item: dict, fields: list[dict]) -> str:
     data = {"title": item.get("title", ""), **(item.get("data") or {})}
     lines = []
     for f in fields:
+        if is_internal_key(f.get("field", "")):
+            continue
         v = data.get(f["field"])
         if v not in (None, "", []):
             lines.append(f.get("fmt", "{v}").format(v=", ".join(map(str, v)) if isinstance(v, list) else v))
     if len(lines) <= 1 and (item.get("content") or "").strip():
         # Only the title rendered (an FAQ or a record with no card fields): sending just the title posted a bare QUESTION to the customer
         # ("How do I get started?") with no answer. Include the record's text, trimmed.
-        lines.append(item["content"].strip()[:700])
+        lines.append(strip_internal(item["content"]).strip()[:700])
     return "\n".join(lines) or item.get("title", "")
 
 
@@ -164,7 +183,7 @@ def rank_by_requirements(items: list[dict], turn) -> list[dict]:
         price = data.get("price_minor")
         over = budget is not None and isinstance(price, (int, float)) and price > budget * 1.10
         text = f"{it.get('title', '')} {it.get('content', '')} {data.get('location', '')}".lower()
-        in_area = bool(area) and any(w in text for w in area)
+        in_area = bool(area) and any(re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", text) for w in area)   # "port" must not match "airport"
         notes = []
         if area:
             notes.append("in the area they asked for" if in_area else "NOT in the area they asked for")
@@ -211,7 +230,7 @@ class KnowledgeCapability(Capability):
                  "for this, and never offer photos a record doesn't have."]
         for ref, it in refs.items():
             fit = it.get("_fit")
-            lines.append(f"[{ref}] {it.get('title', '')}: {(it.get('content') or '')[:500]} [{media_note(it)}]" + (f" [{fit}]" if fit else ""))
+            lines.append(f"[{ref}] {it.get('title', '')}: {strip_internal(it.get('content') or '')[:500]} [{media_note(it)}]" + (f" [{fit}]" if fit else ""))
         return "\n".join(lines)
 
     async def after_turn(self, turn) -> None:
@@ -263,5 +282,5 @@ class KnowledgeCapability(Capability):
             return None
         if any(re.search(p, reply, re.I) for p in CLAIM_PATTERNS):
             cleaned = guards.strip_sentences(reply, CLAIM_PATTERNS)
-            return cleaned or "Which one would you like the full details for?"
+            return cleaned if guards.has_words(cleaned) else "Which one would you like the full details for?"
         return None

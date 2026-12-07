@@ -90,6 +90,31 @@ class Integrations(BaseModel):
     payments_connected: bool = False
     channel_connected: bool = False
 
+class InventoryAttribute(BaseModel):
+    """One thing customers filter on (bedrooms, parking, engine size, class size ...). Pure data: no attribute is special in code."""
+    name: str                                               # key in listings.attributes
+    label: str = ""
+    type: Literal["number", "text", "enum", "bool"] = "text"
+    values: list[str] = Field(default_factory=list)         # enum values
+    aliases: dict[str, list[str]] = Field(default_factory=dict)   # canonical value -> words customers use
+    words: list[str] = Field(default_factory=list)          # words that name this attribute in a message ("bed", "bedroom", "br")
+    match: Literal["min", "max", "exact"] = "exact"         # number: "min" = the listing must have AT LEAST what they ask
+    tolerance: float = 0                                    # number: how far off still counts as a CLOSE alternative
+    public: bool = True                                     # shown to customers; False = staff-only, never on a card or in the prompt
+
+class Inventory(BaseModel):
+    """Where the things the business offers live, and how customers describe them.
+    source="config": the offerings list above (small catalogues). source="listings": the listings table managed in the agency portal
+    (thousands of items, live availability, structured matching)."""
+    source: Literal["config", "listings"] = "config"
+    noun: str = "listing"                                   # what one item is called to customers: property, car, course
+    categories: dict[str, list[str]] = Field(default_factory=dict)   # canonical -> words: {"rent": ["rent", "rental", "lease"]}
+    item_types: dict[str, list[str]] = Field(default_factory=dict)   # canonical -> words: {"flat": ["flat", "apartment"]}
+    attributes: list[InventoryAttribute] = Field(default_factory=list)
+    features: dict[str, list[str]] = Field(default_factory=dict)     # canonical -> words: {"pool": ["pool", "swimming pool"]}
+    nearby: dict[str, list[str]] = Field(default_factory=dict)       # area -> areas customers often accept instead
+    price_tolerance: float = 0.15                           # up to 15% over budget is offered as a CLOSE alternative, never as a match
+
 class BusinessConfig(BaseModel):
     identity: Identity = Field(default_factory=Identity)
     offerings: list[Offering] = Field(default_factory=list)
@@ -103,3 +128,4 @@ class BusinessConfig(BaseModel):
     communication: Communication = Field(default_factory=Communication)
     restrictions: Restrictions = Field(default_factory=Restrictions)
     integrations: Integrations = Field(default_factory=Integrations)
+    inventory: Inventory = Field(default_factory=Inventory)

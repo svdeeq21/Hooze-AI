@@ -79,7 +79,8 @@ class TenantDB:
 
     def rpc(self, name: str, params: dict | None = None):
         # Every tenant-scoped RPC takes p_tenant_id as its first argument.
-        return self._client.rpc(name, {"p_tenant_id": self.tenant_id, **(params or {})})
+        # The scoped tenant is applied LAST, so a caller-supplied p_tenant_id can never redirect the call to another tenant (audit HZ-025).
+        return self._client.rpc(name, {**(params or {}), "p_tenant_id": self.tenant_id})
 
 
 class PlatformDB:
@@ -95,6 +96,20 @@ class PlatformDB:
 
     def for_tenant(self, tenant_id: str) -> TenantDB:
         return TenantDB(self.client, tenant_id)
+
+
+async def fetch_all(make_query, page: int = 1000, max_rows: int = 200_000) -> list[dict]:
+    """Every row of a query, page by page. PostgREST (Supabase) silently CUTS a response at its max-rows setting (1,000 by default), so
+    an unpaged read of a big table looks complete and is not (audit HZ-001). `make_query()` must return a FRESH query each call."""
+    out: list[dict] = []
+    start = 0
+    while start < max_rows:
+        rows = (await make_query().range(start, start + page - 1).execute()).data or []
+        out += rows
+        if len(rows) < page:
+            break
+        start += page
+    return out
 
 
 _client: Any = None

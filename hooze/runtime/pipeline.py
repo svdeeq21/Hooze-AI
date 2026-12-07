@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from hooze.capabilities.availability import resolve_open, to_local
-from hooze.channels.base import InboundMessage
+from hooze.channels.base import InboundMessage, PermanentSendError
 from hooze.kernel.db import first
 from hooze.kernel.locks import distributed_lock
 from hooze.llm.gateway import LLMUnavailable
@@ -99,6 +99,10 @@ class Pipeline:
         tenant_id = channel["tenant_id"]
         try:
             return await self._handle(channel, inbound, trace, replay, attempt, event)
+        except PermanentSendError as e:
+            # Not retryable (see PermanentSendError): record it and finish, instead of re-running the turn and its AI call five times.
+            await self.events.error("SEND_REFUSED", tenant_id=tenant_id, trace_id=trace, error=str(e)[:300])
+            return TurnOutcome("send_failed", detail=str(e)[:200])
         except Exception as e:
             await self.events.error("TURN_CRASHED", tenant_id=tenant_id, trace_id=trace, error=str(e)[:300])
             if self.raise_errors:
@@ -236,6 +240,10 @@ class Pipeline:
                 await out.text(canned, typing=False)
             return TurnOutcome("media", reply=canned)
 
+        if guards.looks_like_auto_reply(text):
+            await self.events.info("AUTO_REPLY_IGNORED", tenant_id=tid, trace_id=trace)
+            return TurnOutcome("ignored", detail="auto_reply")
+
         greeted = False
         if is_new and cfg.first_contact_message:
             await out.text(cfg.first_contact_message, typing=False)
@@ -321,13 +329,16 @@ class Pipeline:
                 fixed = cap.check_reply(turn, reply, turn.results)
                 if fixed is not None:
                     reply = fixed
+            if not guards.has_words(reply) and not execution.results:
+                await self.events.warn("REPLY_EMPTY_REPLACED", tenant_id=tid, trace_id=trace, preview=(reply or "")[:40])
+                reply = "Sorry — could you tell me a bit more about what you need?"
             if guards.looks_like_leak(reply):
                 await self.events.warn("REPLY_LEAK_BLOCKED", tenant_id=tid, trace_id=trace, preview=reply[:80])
                 reply = "Sorry — could you say that again? I want to make sure I get it right."
             last_bot = next((m["content"] for m in reversed(turn.history) if m["sender_type"] == "bot"), "")
             if last_bot and guards.too_similar(reply, last_bot):
                 await self.events.info("REPLY_TOO_SIMILAR", tenant_id=tid, trace_id=trace)
-            if not reply.rstrip().endswith("?"):
+            if "?" not in reply:                       # a question anywhere means the customer already has one to answer (HZ-028)
                 for cap in caps.values():
                     step = await cap.next_step(turn)
                     if step:
@@ -335,6 +346,7 @@ class Pipeline:
                         break
 
         # 7) send
+        turn.scratch["reply_text"] = reply or ""         # after_turn hooks see what the customer was told (e.g. which options were listed, in order)
         t4 = time.perf_counter()
         if reply and greeted and interp.intent == "greeting" and not execution.results:
             await self.events.info("GREETING_REPLY_SUPPRESSED", tenant_id=tid, trace_id=trace)      # the welcome IS the answer to "Hello"

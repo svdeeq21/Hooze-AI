@@ -169,8 +169,9 @@ class LLMGateway:
     """
     def __init__(self, providers: list[LLMProvider], *, timeout: float = 20.0, embedding_dims: int = 768,
                  usage: Optional[UsageRecorder] = None, events=None, provider_cooldown: float = 30.0,
-                 now: Callable[[], float] = time.monotonic):
+                 now: Callable[[], float] = time.monotonic, hedge_after: float = 0.0):
         self.providers, self.timeout, self.dims, self._usage, self.events = providers, timeout, embedding_dims, usage, events
+        self.hedge_after = hedge_after
         self.cooldown, self._now, self._cool = provider_cooldown, now, {}
         self._last_embed_error: dict[str, str] = {}
 
@@ -204,26 +205,50 @@ class LLMGateway:
 
     async def generate(self, tenant_id: str, *, system: str, prompt: str, json_mode: bool = False, max_tokens: int = 600,
                        temperature: float = 0.6, purpose: str = "reply", exclude: frozenset = frozenset()) -> tuple[str, str]:
+        """Try providers in order. HEDGE (audit HZ-005): if the current one has not answered within `hedge_after` seconds, the next one
+        is started alongside it and the first good answer wins (the other is cancelled). A slow primary used to cost the customer its
+        whole timeout (p90 turn 11.9 s in production) before the fallback was even asked."""
         failed: list[str] = []
+        slow: list[str] = []
         loop = asyncio.get_event_loop()
         pool = [p for p in self.providers if p.name not in exclude] or list(self.providers)      # `exclude` is a preference, never a reason to fail
-        candidates = [p for p in pool if not self._cooling(p, "gen")] or pool                  # all cooling => still try
-        for p in candidates:
-            t0 = loop.time()
-            try:
-                text = await asyncio.wait_for(p.generate(system=system, prompt=prompt, json_mode=json_mode,
-                                                         max_tokens=max_tokens, temperature=temperature), self.timeout)
-                self._clear(p, "gen")
-                await self._meter(tenant_id, "llm_call", p.name, purpose, (loop.time() - t0) * 1000)
-                if failed and self.events:
-                    await self.events.warn("LLM_FALLBACK_USED", tenant_id=tenant_id, provider=p.name, failed=failed)
-                return text, p.name
-            except Exception as e:
-                failed.append(p.name)
-                self._trip(p, "gen")
-                if self.events:
-                    await self.events.warn("LLM_PROVIDER_FAILED", tenant_id=tenant_id, provider=p.name, error=(str(e) or type(e).__name__)[:160],
-                                           cooldown_s=self.cooldown)
+        queue = [p for p in pool if not self._cooling(p, "gen")] or list(pool)                  # all cooling => still try
+        running: dict[asyncio.Task, tuple] = {}
+
+        def start(p) -> None:
+            call = p.generate(system=system, prompt=prompt, json_mode=json_mode, max_tokens=max_tokens, temperature=temperature)
+            running[asyncio.ensure_future(asyncio.wait_for(call, self.timeout))] = (p, loop.time())
+
+        try:
+            while queue or running:
+                if not running:
+                    start(queue.pop(0))
+                hedge = self.hedge_after if (queue and self.hedge_after > 0) else None
+                done, _ = await asyncio.wait(list(running), timeout=hedge, return_when=asyncio.FIRST_COMPLETED)
+                if not done:                                               # still waiting after the hedge delay: ask the next one too
+                    slow.extend(p.name for p, _ in running.values() if p.name not in slow)
+                    start(queue.pop(0))
+                    continue
+                for task in done:
+                    p, t0 = running.pop(task)
+                    try:
+                        text = task.result()
+                    except Exception as e:
+                        failed.append(p.name)
+                        self._trip(p, "gen")
+                        if self.events:
+                            await self.events.warn("LLM_PROVIDER_FAILED", tenant_id=tenant_id, provider=p.name, error=(str(e) or type(e).__name__)[:160],
+                                                   cooldown_s=self.cooldown)
+                        continue
+                    self._clear(p, "gen")
+                    await self._meter(tenant_id, "llm_call", p.name, purpose, (loop.time() - t0) * 1000)
+                    if (failed or slow) and self.events:
+                        await self.events.warn("LLM_FALLBACK_USED", tenant_id=tenant_id, provider=p.name, failed=failed,
+                                               slow=[n for n in slow if n != p.name])
+                    return text, p.name
+        finally:
+            for task in running:                                           # the losing call is abandoned, never left running
+                task.cancel()
         raise LLMUnavailable(f"all providers failed: {failed}")
 
     async def interpret(self, tenant_id: str, *, system: str, prompt: str) -> InterpretResult:
@@ -299,4 +324,4 @@ def build_default_gateway(settings, usage: Optional[UsageRecorder] = None, event
     ordered = [available[n] for n in dict.fromkeys(wanted) if n in available]
     ordered += [p for n, p in available.items() if n not in {x.name for x in ordered}]       # never drop a configured provider just because the list forgot it
     return LLMGateway(ordered, timeout=settings.llm_timeout_seconds, embedding_dims=settings.embedding_dims, usage=usage, events=events,
-                      provider_cooldown=settings.llm_provider_cooldown_seconds)
+                      provider_cooldown=settings.llm_provider_cooldown_seconds, hedge_after=settings.llm_hedge_after_seconds)

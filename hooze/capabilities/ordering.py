@@ -423,7 +423,8 @@ class OrderingCapability(Capability):
         if any(r.tool in {"add_product", "remove_item", "set_quantity", "set_fulfillment"} and r.ok for r in results):
             return None
         if any(re.search(p, reply, re.I) for p in ADD_CLAIM):
-            return guards.strip_sentences(reply, ADD_CLAIM) or "What would you like to order?"
+            cleaned = guards.strip_sentences(reply, ADD_CLAIM)
+            return cleaned if guards.has_words(cleaned) else "What would you like to order?"
         return None
 
     async def next_step(self, turn) -> Optional[str]:

@@ -1,14 +1,15 @@
 @import "tailwindcss";
 
-/* Hooze brand: amber on near-black, Syne headings, Outfit body (locked brand decision).
+/* Hooze brand: champagne bronze (sampled from the Hooze logo) on near-black, Syne headings, Outfit body.
+   Token names are unchanged (--color-amber is the accent) so every existing screen follows the logo's palette.
    Dark is the default. A light theme follows the device setting, or the theme switch in the sidebar (data-theme on <html>). */
 @theme {
   --color-ink: #0e0e0f;
   --color-panel: #161618;
   --color-raised: #1d1d20;
   --color-line: #2a2a2e;
-  --color-amber: #f5a623;
-  --color-amber-dim: #c4841a;
+  --color-amber: #c9a066;
+  --color-amber-dim: #a8834f;
   --color-on-amber: #0e0e0f;
   --color-text: #ece8e1;
   --color-muted: #8d8a85;
@@ -25,14 +26,14 @@
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     --color-ink: #f6f3ee; --color-panel: #ffffff; --color-raised: #f0ebe3; --color-line: #e2dbcf;
-    --color-amber: #b86e00; --color-amber-dim: #9a5c00; --color-on-amber: #ffffff;
+    --color-amber: #8a6232; --color-amber-dim: #6f4e27; --color-on-amber: #ffffff;
     --color-text: #1b1a19; --color-muted: #6b665e; --color-ok: #1d8a56; --color-bad: #c63a2f; --color-warn: #a86300;
     --color-chat: #ede6da; --color-bubble-out: #d4f1cf;
   }
 }
 :root[data-theme="light"] {
   --color-ink: #f6f3ee; --color-panel: #ffffff; --color-raised: #f0ebe3; --color-line: #e2dbcf;
-  --color-amber: #b86e00; --color-amber-dim: #9a5c00; --color-on-amber: #ffffff;
+  --color-amber: #8a6232; --color-amber-dim: #6f4e27; --color-on-amber: #ffffff;
   --color-text: #1b1a19; --color-muted: #6b665e; --color-ok: #1d8a56; --color-bad: #c63a2f; --color-warn: #a86300;
   --color-chat: #ede6da; --color-bubble-out: #d4f1cf;
 }
@@ -44,5 +45,15 @@ body { background: var(--color-ink); color: var(--color-text); font-family: var(
 :root { color-scheme: dark; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { color-scheme: light; } }
 :root[data-theme="light"] { color-scheme: light; }
-:focus-visible { outline: 2px solid var(--color-amber); outline-offset: 2px; }
+/* keyboard focus ring; not on things only code focuses (tabindex=-1: the tour's heading, a drawer panel) so they don't look like inputs */
+:focus-visible:not([tabindex="-1"]) { outline: 2px solid var(--color-amber); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }
+
+/* The logo is white + bronze on transparent: it always sits on the dark brand plate, in light theme too (never recoloured). */
+.brand-plate { background: radial-gradient(120% 120% at 30% 0%, #1f1c18 0%, #0e0e0f 55%); }
+.brand-sheen { background: linear-gradient(90deg, transparent, color-mix(in srgb, #c9a066 70%, transparent), transparent); background-size: 200% 100%; animation: brand-sheen 1.6s ease-in-out infinite; }
+@keyframes brand-sheen { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@keyframes brand-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.brand-rise { animation: brand-rise .5s ease-out both; }
+.pb-safe { padding-bottom: env(safe-area-inset-bottom); }
+@media (prefers-reduced-motion: reduce) { .brand-sheen { animation: none; background: color-mix(in srgb, #c9a066 45%, transparent); } .brand-rise { animation: none; } }

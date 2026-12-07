@@ -29,6 +29,13 @@ UNIQUES: dict[str, list[tuple[tuple, Optional[Callable]]]] = {
     "inbound_events": [(("channel_id", "provider_message_id"), lambda r: r.get("provider_message_id") is not None)],
     "demo_links": [(("token_hash",), None)],
     "report_log": [(("tenant_id", "kind", "period"), None)],
+    # migrations/0011
+    "agency_users": [(("email",), None)],
+    "user_sessions": [(("token_hash",), None)],
+    "auth_tokens": [(("token_hash",), None)],
+    "listings": [(("tenant_id", "ref"), None)],
+    "leads": [(("tenant_id", "contact_id"), None)],
+    "agency_settings": [(("tenant_id",), None)],
 }
 
 
@@ -56,6 +63,8 @@ class FakeQuery:
     def eq(self, c, v): self._filters.append((c, "eq", v)); return self
     def neq(self, c, v): self._filters.append((c, "neq", v)); return self
     def in_(self, c, v): self._filters.append((c, "in", list(v))); return self
+    def ilike(self, c, pattern): self._filters.append((c, "ilike", pattern)); return self
+    def is_(self, c, v): self._filters.append((c, "is", v)); return self
     def lt(self, c, v): self._filters.append((c, "lt", v)); return self
     def lte(self, c, v): self._filters.append((c, "lte", v)); return self
     def gt(self, c, v): self._filters.append((c, "gt", v)); return self
@@ -70,9 +79,15 @@ class FakeQuery:
             if op == "eq" and x != v: return False
             if op == "neq" and x == v: return False
             if op == "in" and x not in v: return False
+            if op == "ilike" and not re.fullmatch(re.escape(str(v).lower()).replace("%", ".*").replace("_", "."), str(x or "").lower(), re.S): return False
+            if op == "is" and not ((v in (None, "null") and x is None) or (v not in (None, "null") and x is not None)): return False
             if op in ("lt", "lte", "gt", "gte"):
                 if x is None: return False
-                x, v2 = str(x), str(v)
+                num = (int, float)
+                if isinstance(x, num) and not isinstance(x, bool) and isinstance(v, (*num, str)) and re.fullmatch(r"-?\d+(\.\d+)?", str(v)):
+                    x, v2 = float(x), float(v)          # Postgres compares numbers as numbers: 9,000,000 <= 50,000,000
+                else:
+                    x, v2 = str(x), str(v)              # ISO timestamps / text compare lexically, as in Postgres
                 if (op == "lt" and not x < v2) or (op == "lte" and not x <= v2) or (op == "gt" and not x > v2) or (op == "gte" and not x >= v2): return False
         return True
 
@@ -110,6 +125,7 @@ class FakeQuery:
             out.sort(key=lambda r: (r.get(col) is None, str(r.get(col))), reverse=desc)
         if self._range: out = out[self._range[0]: self._range[1] + 1]
         if self._limit is not None: out = out[: self._limit]
+        if self.db.max_rows is not None: out = out[: self.db.max_rows]      # PostgREST's max-rows cap (Supabase default 1000)
         return Result(out, count=total if self._count else None)
 
 
@@ -119,9 +135,10 @@ class FakeRPC:
 
 
 class FakeDB:
-    def __init__(self, clock: Clock):
+    def __init__(self, clock: Clock, max_rows: Optional[int] = None):
         self.tables: dict[str, list[dict]] = {}
         self.clock, self._n = clock, 0
+        self.max_rows = max_rows          # set to 1000 to behave like a real Supabase project (rows past the cap are silently cut)
 
     def stamp(self) -> str:
         self._n += 1
@@ -209,6 +226,38 @@ class FakeDB:
         b.update(status=p["p_status"], confirmed_at=p["p_confirmed_at"] if p["p_status"] == "confirmed" else None, staff_notes=p["p_notes"])
         self.tables.setdefault("messages", []).append({"id": str(uuid.uuid4()), "tenant_id": b["tenant_id"], "conversation_id": b["conversation_id"], "sender_type": "system",
                                                        "direction": "outbound", "content": f"Booking {p['p_status']}: {b['subject']}", "created_at": self.stamp()})
+        return [dict(b)]
+
+
+    # ── migrations/0011 ──
+    def rpc_consume_auth_token(self, p):
+        now = self.clock().isoformat()
+        for r in self.tables.get("auth_tokens", []):
+            if r["token_hash"] == p["p_token_hash"] and r["purpose"] == p["p_purpose"] and r.get("used_at") is None and r["expires_at"] > now:
+                r["used_at"] = now
+                return [dict(r)]
+        return []
+
+    def rpc_schedule_booking_tx(self, p):
+        """Mirrors schedule_booking_tx: refuses an overlap with another CONFIRMED inspection of the same agent or the same listing."""
+        rows = self.tables.get("bookings", [])
+        b = next((x for x in rows if x["id"] == p["p_booking_id"] and x["tenant_id"] == p["p_tenant_id"]), None)
+        if not b or b["status"] not in p["p_allowed_from"]:
+            return []
+        start = datetime.fromisoformat(p["p_scheduled_at"])
+        end = start + timedelta(minutes=p["p_duration"])
+        for x in rows:
+            if x["tenant_id"] != p["p_tenant_id"] or x["id"] == b["id"] or x["status"] != "confirmed" or not x.get("scheduled_at"):
+                continue
+            xs = datetime.fromisoformat(x["scheduled_at"])
+            xe = xs + timedelta(minutes=x.get("duration_minutes") or 60)
+            same = (p["p_assigned_user_id"] and x.get("assigned_user_id") == p["p_assigned_user_id"]) or (b.get("listing_id") and x.get("listing_id") == b.get("listing_id"))
+            if same and xs < end and xe > start:
+                raise Exception(f"BOOKING_CONFLICT {x['id']}")
+        b.update(status="confirmed", scheduled_at=start.isoformat(), confirmed_at=start.isoformat(), duration_minutes=p["p_duration"],
+                 assigned_user_id=p["p_assigned_user_id"], staff_notes=p["p_notes"] if p["p_notes"] is not None else b.get("staff_notes"), updated_at=self.stamp())
+        self.tables.setdefault("messages", []).append({"id": str(uuid.uuid4()), "tenant_id": b["tenant_id"], "conversation_id": b["conversation_id"], "sender_type": "system",
+                                                       "direction": "outbound", "content": f"Inspection scheduled: {b['subject']}", "created_at": self.stamp()})
         return [dict(b)]
 
 

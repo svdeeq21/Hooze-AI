@@ -2,11 +2,16 @@
 
     python -m scripts.demo_server          # http://127.0.0.1:8000   operator key: demo-key
 
+It also seeds "Lagos Homes & Co", a real-estate agency on live listings with one portal account per role (owner / admin / agent /
+viewer; the e-mails and passwords are printed at start-up: in-memory demo accounts only) and a few real conversations that produced
+leads, an inspection request, a confirmed inspection and a hand-off.
+
 Purpose: click through the dashboard (and develop it) safely. Everything resets when you stop it. Sends go to a recording fake, so
 "reply as human" / "mark ready" appear in the history but nothing is sent anywhere. NEVER point production traffic at this.
 """
 import asyncio
 import os
+import re
 
 import uvicorn
 
@@ -18,7 +23,9 @@ from hooze.runtime.inbox import Inbox
 from hooze.runtime.maintenance import Maintenance
 from hooze.security import Vault
 from hooze.settings import Settings
+from hooze.runtime.models import Action, Interpretation
 from tests.conftest import food_config, make_world, realestate_config
+from tests.portal_world import EMAILS, PASSWORDS, lagos_config, seed_portal
 from tests.fakes import Clock, FakeDB
 from tests.test_api import HybridFactory
 from tests.test_capabilities import _request
@@ -35,11 +42,50 @@ DEMO_KEY = os.environ.get("DEMO_KEY", "demo-key")
 PORT = int(os.environ.get("DEMO_PORT", "8000"))
 
 
+def _ref(system: str, title: str) -> str:
+    m = re.search(r"\[(L\d+)\] " + re.escape(title), system)
+    return m.group(1) if m else ""
+
+
+async def seed_agency(w) -> None:
+    """Portal demo data produced by the REAL pipeline (scripted model): leads, a request, a confirmed inspection, a hand-off."""
+    w.seed = await seed_portal(w)
+
+    async def turn(phone: str, name: str, text: str, *script) -> None:
+        w.clock.advance(seconds=50)
+        w.llm.script[:] = list(script)
+        await w.send(text, phone, name=name)
+        w.llm.script.clear()                       # never let an unused scripted answer leak into another customer's turn
+
+    say = lambda reply, *actions: Interpretation(reply=reply, actions=[Action(function=f, args=a) for f, a in actions])
+    chidi, amaka, tunde = "2348031110001", "2348031110002", "2348031110003"
+    await turn(chidi, "Chidi Okafor", "Hi, I want to rent a 3 bedroom flat in Lekki, my budget is 5m",
+               say("I have two good options: 3-Bed Flat, Admiralty Road in Lekki Phase 1 (₦4.5m a year), and 3-Bed Terrace, Abraham Adesanya in Ajah "
+                   "(₦3.8m a year: close to Lekki rather than in it, and a terrace rather than a flat). Would you like to see either?"))
+    await turn(chidi, "Chidi Okafor", "Show me the first one",
+               lambda s, p: say("Here it is!", ("share_listing", {"ref": _ref(s, "3-Bed Flat, Admiralty Road")})))
+    await turn(chidi, "Chidi Okafor", "Nice. Can I inspect it on Saturday at 11am?", say("", ("request_booking", {"preferred_time": "Saturday 11am"})))
+
+    await turn(amaka, "Amaka Eze", "Good afternoon. I'm looking to buy a 4 bedroom duplex in Lekki Phase 1, budget around 300 million",
+               say("Good afternoon Amaka! The 4-Bed Detached Duplex, Lekki Phase 1 is listed at ₦250m with Governor's consent. Shall I send the details?"))
+    await turn(amaka, "Amaka Eze", "I'd rather speak to a person about payment plans please")       # the hand-off gate: no model call
+
+    await turn(tunde, "Tunde Bello", "Hello, I need a 2 bedroom flat for rent in Yaba under 3m",
+               say("The 2-Bed Flat, Alagomeji in Yaba is ₦2.2m a year and available now. Would you like to see it?"))
+    await turn(tunde, "Tunde Bello", "Yes please, Friday afternoon works", say("", ("request_booking", {"subject": "2-Bed Flat, Alagomeji", "preferred_time": "Friday 3pm"})))
+    booking = [b for b in w.db.rows("bookings") if b["tenant_id"] == w.tid and b["subject"] == "2-Bed Flat, Alagomeji"][0]
+    agent = w.seed["users"]["agent"]["id"]
+    await w.cap("booking").schedule(booking["id"], "2026-09-26T10:00:00+01:00", 60, agent, "Keys with the caretaker", reschedule=False, check_hours=True)
+    await turn("2348031110004", "Bisi", "Hello")
+
+
 async def build() -> Container:
     clock, db = Clock(), FakeDB(Clock())
     db.clock = clock
     re_w = await make_world(realestate_config(), tenant_name="praise-dynasty", db=db, clock=clock)
     food_w = await make_world(food_config(), tenant_name="spud-box", db=db, clock=clock)
+    agency_w = await make_world(lagos_config(), tenant_name="lagos-homes", db=db, clock=clock)
+    await seed_agency(agency_w)
     await _request(re_w)                      # a pending inspection booking
     await _pending(food_w)                    # an order awaiting payment
     ref = db.rows("payments")[0]["reference"]
@@ -82,7 +128,11 @@ async def make_app():
 
 async def main():
     app = await make_app()
-    print(f"\n  DEMO API  http://127.0.0.1:{PORT}   operator key: {DEMO_KEY}\n", flush=True)
+    print(f"\n  DEMO API  http://127.0.0.1:{PORT}   operator key: {DEMO_KEY}", flush=True)
+    print("  Agency portal demo accounts (in-memory, Lagos Homes & Co):", flush=True)
+    for role, pw in PASSWORDS.items():
+        print(f"    {role:<7} {EMAILS[role]:<28} {pw}", flush=True)
+    print(flush=True)
     await uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning")).serve()
 
 

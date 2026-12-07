@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from hooze.api import admin, internal, operator, webchat, webhooks
+from hooze.api import admin, internal, operator, portal, webchat, webhooks
 from hooze.api.deps import Container, build_container
 from hooze.settings import get_settings
 
@@ -55,8 +55,8 @@ def create_app(container: Optional[Container] = None) -> FastAPI:
 
     if origins:     # Only the dashboard's own origin(s) may call the API from a browser.
         app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], max_age=600,
-                           allow_headers=["x-api-key", "content-type", "ngrok-skip-browser-warning"])
-    for r in (webhooks.router, webchat.router, operator.router, admin.router, internal.router):     # operator BEFORE admin: literal paths beat `{action}`
+                           allow_headers=["x-api-key", "authorization", "content-type", "ngrok-skip-browser-warning"])
+    for r in (webhooks.router, webchat.router, portal.router, operator.router, admin.router, internal.router):     # operator BEFORE admin: literal paths beat `{action}`
         app.include_router(r)
 
     @app.get("/health")

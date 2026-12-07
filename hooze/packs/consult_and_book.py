@@ -51,19 +51,25 @@ PLAYBOOK = PlaybookSpec(
 def _caps(bc) -> dict:
     slots = [s.model_dump() for s in bc.qualification_slots]
     seen: list[str] = []
+    from hooze.capabilities.knowledge import is_internal_key
     for o in bc.offerings:
         for k in o.details:
-            if k not in seen:
+            if k not in seen and not is_internal_key(k):
                 seen.append(k)
     fmt = {"location": "📍 {v}", "price": "💰 {v}"}
     card = [{"field": "title", "fmt": "*{v}*"}] + [{"field": k, "fmt": fmt.get(k, f"{k.replace('_', ' ').title()}: {{v}}")} for k in seen]
     if any(o.url for o in bc.offerings):
         card.append({"field": "url", "fmt": "🔗 {v}"})      # the listing's own page/brochure link: it was stored but never shown on the card
-    caps = {"qualification": {"slots": slots, "stuck_after_user_messages": bc.stuck_after_user_messages},
+    caps: dict = {}
+    if bc.inventory.source == "listings":
+        # FIRST, so its reading of the latest message (budget, area, "the second one") is in the slots before qualification asks anything
+        caps["listings"] = {**bc.inventory.model_dump(exclude={"source"}), "max_media": 4}
+    caps |= {"qualification": {"slots": slots, "stuck_after_user_messages": bc.stuck_after_user_messages},
             "knowledge": {"top_k": 5, "threshold": 0.30, "card_fields": card, "share_media": True},
             "nudges": {"enabled": True, "dry_run": True, "window": [8, 20], "max_steps": 3}}   # dry-run until reviewed on real conversations
     if bc.booking.enabled:
         caps["booking"] = {"subject_label": bc.booking.subject_label}
+    caps["leads"] = {}                       # every enquiry becomes a lead in the agency portal (needs migration 0011; harmless without it)
     return caps
 
 

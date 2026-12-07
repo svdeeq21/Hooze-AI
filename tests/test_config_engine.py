@@ -61,7 +61,7 @@ def test_same_goal_same_machinery_industry_is_only_a_label():
 
 
 def test_goals_select_different_capability_sets():
-    assert set(compile_config(realestate_config()).runtime.capabilities) == {"handoff", "qualification", "knowledge", "booking", "nudges"}
+    assert set(compile_config(realestate_config()).runtime.capabilities) == {"handoff", "qualification", "knowledge", "booking", "nudges", "leads"}
     assert set(compile_config(food_config()).runtime.capabilities) == {"handoff", "ordering", "availability"}
 
 

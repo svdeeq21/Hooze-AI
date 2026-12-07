@@ -53,13 +53,49 @@ def fence_customer_text(text: str) -> str:
 
 
 _GREETING_WORDS = frozenset("""hi hii hiii hello helloo hellooo hey heyy hiya howdy yo greetings good morning afternoon evening day night there
-gm everyone all sir ma madam dear boss oga bros team please pls how are you u doing hope is it going whats what's up sup well fine""".split())
+gm gd evn eve mrn morn everyone all sir sirs ma mam madam dear boss oga bros bro sis team please pls how are you u doing hope is it going whats what's
+up sup well fine far body na una wetin dey sup howfar compliments season seasons happy new year merry christmas eid mubarak salam salaam
+salaams alaikum alaykum assalamu asalam assalam as salam peace and to with welcome of the""".split())
+_TITLES = frozenset("mr mrs miss ms dr chief engr prof pastor alhaji hajia madam sir aunty auntie uncle brother sister".split())
+
+
+def _squash(word: str) -> str:
+    return re.sub(r"(.)\1{2,}", r"\1", word)          # "heyyy" -> "hey", "hellooo" -> "hello", "hiiii" -> "hi"
 
 
 def is_pure_greeting(text: str) -> bool:
-    """"Hello", "Hi there", "Good evening sir": nothing to answer beyond the welcome. A real question ("hi, how much is the 2-bed?") is not."""
-    words = re.findall(r"[a-z']+", (text or "").lower())
-    return 0 < len(words) <= 7 and all(w in _GREETING_WORDS for w in words)
+    """"Hello", "Hi there", "Good evening sir", "Heyyy", "How far", "Good evening Mr. Ade": nothing to answer beyond the welcome.
+    A real question ("hi, how much is the 2-bed?") is not. A name after a title (Mr. Ade) is allowed (audit HZ-011)."""
+    words = [_squash(w) for w in re.findall(r"[a-z']+", (text or "").lower())]
+    if not 0 < len(words) <= 8:
+        return False
+    for i, w in enumerate(words):
+        if w in _GREETING_WORDS or w.rstrip("s") in _GREETING_WORDS or re.sub(r"(.)\1+", r"\1", w) in _GREETING_WORDS:
+            continue
+        if w in _TITLES or (i > 0 and words[i - 1] in _TITLES):
+            continue
+        return False
+    return True
+
+
+def has_words(text: str) -> bool:
+    """True if a reply says something: at least one letter or digit. "😊" or "📸" alone is not a reply (audit HZ-010)."""
+    return any(ch.isalnum() for ch in (text or ""))
+
+
+_AUTO_REPLY = [
+    r"\b(this is an? )?(automated|automatic|auto)[- ]?(reply|response|message|responder)\b",
+    r"\b(i am|i'm|we are|we're) (currently )?(away|out of (the )?office|unavailable|not available)\b.*\b(get back|respond|reply|return)\b",
+    r"\bthank(s| you) for (contacting|messaging|reaching out to|your message to)\b.*\b(we will|we'll|will get back|shortly|as soon as|respond)\b",
+    r"\b(our )?(business|office) hours are\b.*\b(we will|we'll) (reply|respond|get back)\b",
+    r"\bthis (number|line) (is|does) not (monitored|receive)\b",
+]
+
+
+def looks_like_auto_reply(text: str) -> bool:
+    """Another business's away message / auto-responder. Answering it starts a bot-to-bot loop (audit HZ-016)."""
+    t = (text or "").strip().lower()
+    return 20 <= len(t) <= 700 and any(re.search(p, t, re.S) for p in _AUTO_REPLY)
 
 
 def history_line(text: str) -> str:

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { cx } from "../lib/util";
 
@@ -78,6 +78,7 @@ export const Toggle = ({ checked, onChange, label, disabled }: { checked: boolea
 
 // ── modal ────────────────────────────────────────────────────────────
 export function Modal({ open, onClose, title, children, wide }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode; wide?: boolean }) {
+  const titleId = useId();                  // the dialog is announced by its title (screen readers said just "dialog" before)
   useEffect(() => {
     if (!open) return;
     const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -89,8 +90,8 @@ export function Modal({ open, onClose, title, children, wide }: { open: boolean;
       {open && (
         <motion.div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/70 p-4 pt-[8vh]" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={onClose}>
           <motion.div onMouseDown={(e) => e.stopPropagation()} initial={{ y: 12, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 12, opacity: 0 }}
-            className={cx("w-full rounded-xl border border-line bg-panel shadow-2xl", wide ? "max-w-3xl" : "max-w-lg")} role="dialog" aria-modal="true">
-            <header className="flex items-center justify-between border-b border-line px-5 py-3"><h2 className="font-display text-base">{title}</h2><button onClick={onClose} className="text-muted hover:text-text cursor-pointer" aria-label="Close">✕</button></header>
+            className={cx("w-full rounded-xl border border-line bg-panel shadow-2xl", wide ? "max-w-3xl" : "max-w-lg")} role="dialog" aria-modal="true" aria-labelledby={titleId}>
+            <header className="flex items-center justify-between border-b border-line px-5 py-3"><h2 id={titleId} className="font-display text-base">{title}</h2><button type="button" onClick={onClose} className="text-muted hover:text-text cursor-pointer" aria-label="Close">✕</button></header>
             <div className="p-5">{children}</div>
           </motion.div>
         </motion.div>

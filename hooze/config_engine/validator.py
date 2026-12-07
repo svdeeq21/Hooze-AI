@@ -68,12 +68,18 @@ def validate(bc: BusinessConfig) -> ValidationReport:
         check(bool(bc.hours), "hours", "Opening hours not set; the assistant will accept orders 24/7.", "hours", blocking=False)
     elif goal == "consult_and_book":
         check(bool(bc.qualification_slots), "qualification_slots", "Define what you need to know before recommending (e.g. budget, area, purpose).", "qualification_slots")
-        check(bool(bc.offerings or bc.faqs), "knowledge", "Add offerings or FAQs so the assistant has something verified to talk about.", "offerings")
+        check(bool(bc.offerings or bc.faqs or bc.inventory.source == "listings"), "knowledge", "Add offerings or FAQs so the assistant has something verified to talk about.", "offerings")
         check(bc.booking.enabled, "booking.enabled", "Enable booking so interested customers can request a visit/appointment.", "booking.enabled")
         priced = [o for o in bc.offerings if o.price_minor is not None or o.price_note or "price" in o.details]
         check(not bc.offerings or bool(priced), "offerings.price", "None of your offerings show a price; customers will be told it's on request.", "offerings.price", blocking=False)
     if bc.communication.mode == "after_hours":
         check(bool(bc.hours), "hours.after_hours", "After-hours mode needs your opening hours, so the assistant knows when to stay quiet.", "hours")
+    if bc.inventory.source == "listings":
+        names = [a.name for a in bc.inventory.attributes]
+        check(len(names) == len(set(names)), "inventory.attributes", "Two inventory attributes share a name.", "inventory.attributes")
+        check(goal == "consult_and_book", "inventory.source", "A listings inventory is only used by the consult-and-book sales process.", "inventory.source")
+    dup = sorted({o.name.strip().lower() for o in bc.offerings if [x.name.strip().lower() for x in bc.offerings].count(o.name.strip().lower()) > 1})
+    check(not dup, "offerings.duplicate", f"Two offerings have the same name: {', '.join(dup[:3])}. Give each a distinct name.", "offerings", blocking=False)
     check(bc.integrations.channel_connected, "integrations.channel", "WhatsApp channel is not connected yet.", "integrations.channel_connected")
 
     if goal:                                   # the compiled playbook must itself be sane

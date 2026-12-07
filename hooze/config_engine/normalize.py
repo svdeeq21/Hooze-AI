@@ -19,7 +19,7 @@ from hooze.config_engine.schema import BusinessConfig
 SLOT_TYPES = ("text", "number", "money", "enum", "bool")
 GOALS = ("order", "consult_and_book")
 KNOWN_TOP = ("identity", "offerings", "faqs", "qualification_slots", "stuck_after_user_messages", "sales_process",
-             "booking", "hours", "handoff", "communication", "restrictions", "integrations")
+             "booking", "hours", "handoff", "communication", "restrictions", "integrations", "inventory")
 
 
 class ConfigProblem(Exception):
@@ -231,6 +231,9 @@ def normalize_raw(raw: Any) -> tuple[dict, list[str]]:
         "restrictions": {"never_say": _str_list(r.get("never_say")), "prohibited_claims": _str_list(r.get("prohibited_claims"))},
         "integrations": {"payments": _s(payments) or None, "payments_connected": bool(ig.get("payments_connected")),
                          "channel_connected": bool(ig.get("channel_connected"))},
+        # Where the inventory lives + its vocabulary (set by the platform's "enable listings" step). Passed through untouched:
+        # dropping it here would silently switch a portal-managed agency back to the config list on the next save.
+        "inventory": _obj(raw.get("inventory")),
     }
     return clean, fixes
 

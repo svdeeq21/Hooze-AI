@@ -13,6 +13,11 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
 
+class PermanentSendError(RuntimeError):
+    """The provider REFUSED the message (4xx other than 408/429: number not on WhatsApp, bad payload, unknown instance).
+    Retrying the turn cannot fix it, so the queue must not re-run the whole turn (and its AI call) five times (audit HZ-008)."""
+
+
 @dataclass
 class InboundMessage:
     provider_message_id: Optional[str]

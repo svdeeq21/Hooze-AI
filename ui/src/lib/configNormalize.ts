@@ -10,7 +10,7 @@ import type { BusinessConfig, Mode, Offering, OptionGroup, Slot } from "./api";
 
 type Obj = Record<string, unknown>;
 const SLOT_TYPES = ["text", "number", "money", "enum", "bool"] as const;
-const KNOWN_TOP = ["identity", "offerings", "faqs", "qualification_slots", "stuck_after_user_messages", "sales_process", "booking", "hours", "handoff", "communication", "restrictions", "integrations"];
+const KNOWN_TOP = ["identity", "offerings", "faqs", "qualification_slots", "stuck_after_user_messages", "sales_process", "booking", "hours", "handoff", "communication", "restrictions", "integrations", "inventory"];
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const obj = (v: unknown): Obj => (isObj(v) ? v : {});
@@ -137,6 +137,8 @@ export function normalizeConfig(raw: unknown): Normalized {
     communication: { tone: str(c.tone) || "warm, brief and professional", greeting: str(c.greeting), rules: strList(c.rules), mode: toMode(c.mode) },
     restrictions: { never_say: strList(rs.never_say), prohibited_claims: strList(rs.prohibited_claims) },
     integrations: { payments: str(ig.payments) || null, payments_connected: !!ig.payments_connected, channel_connected: !!ig.channel_connected },
+    // set by the platform's "enable listings" step; kept as-is so saving here never switches an agency's inventory back to this list
+    ...(isObj(r.inventory) && Object.keys(r.inventory).length ? { inventory: r.inventory } : {}),
   };
   return { config, fixes };
 }

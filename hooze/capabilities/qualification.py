@@ -45,10 +45,17 @@ def _num(text: Any) -> Optional[float]:
     return float(m.group()) if m else None
 
 
+ANY_ANSWERS = {"any", "anything", "either", "either one", "any one", "anyone", "both", "no preference", "doesn't matter", "doesnt matter",
+               "not fussy", "open", "flexible", "whatever", "any area", "anywhere", "any location", "not sure yet", "no idea"}
+
+
 def coerce_slot(spec: dict, raw: Any) -> tuple[bool, Any]:
     t = spec.get("type", "text")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return False, None
+    if isinstance(raw, str) and re.sub(r"[^\w\s']", "", raw).strip().lower() in ANY_ANSWERS:
+        # "Any" / "either" IS an answer. Rejecting it left the slot empty, so the assistant asked the same question again (audit HZ-012).
+        return True, "any"
     if t == "money":
         v = normalize_money(raw)
         return (v is not None), v

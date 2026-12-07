@@ -65,7 +65,9 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
     llm_timeout_seconds: float = 20.0
-    llm_provider_order: str = "gemini,groq"       # try providers in this order; put the one that is working best FIRST
+    llm_provider_order: str = "groq,gemini"       # try providers in this order; put the one that is working best FIRST.
+                                                  # Groq first since audit HZ-005: it answered 195 of 206 production calls; Gemini 11.
+    llm_hedge_after_seconds: float = 2.5          # no answer yet after this long -> ask the next provider too, first good answer wins (0 = off)
     groq_reasoning_effort: str = ""               # "low" makes gpt-oss answer faster and stops it spending its whole token budget thinking ("" = don't send)
     llm_outage_attempts: int = 3                  # when EVERY provider fails: hold + retry this many times, then hand to a human
     channel_reemit_seconds: int = 1800            # a WhatsApp number that stays disconnected is re-reported at most this often

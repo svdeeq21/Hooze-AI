@@ -4,6 +4,7 @@ import { clearSession, getSession } from "../lib/api";
 import { getTheme, setTheme, type ThemeChoice } from "../lib/theme";
 import { cx } from "../lib/util";
 import { Button } from "../components/ui";
+import { BrandLockup } from "../brand/Brand";
 
 const nav = [{ to: "/", label: "Overview", icon: "◎" }, { to: "/clients", label: "Clients", icon: "▤" }, { to: "/events", label: "Events", icon: "≋" }] as const;
 
@@ -35,7 +36,7 @@ export default function Shell() {
   const s = getSession();
   const [open, setOpen] = useState(false);
   const path = useRouterState({ select: (r) => r.location.pathname });
-  const brand = <span className="font-display text-lg font-bold">Hooze <span className="text-amber">Op</span></span>;
+  const brand = <BrandLockup sub="Operator console" compact />;
   const footer = (
     <div className="space-y-3 text-xs text-muted">
       <ThemeSwitch />

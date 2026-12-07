@@ -206,8 +206,8 @@ async def test_a_persistent_outage_hands_over_to_a_human_on_the_third_attempt_on
 # ── 6. the AI chain ───────────────────────────────────────────────────
 def test_the_provider_order_is_configurable_so_the_reliable_one_can_go_first():
     mk = lambda **kw: [p.name for p in build_default_gateway(Settings(_env_file=None, gemini_api_key="g", groq_api_key="q", **kw)).providers]
-    assert mk() == ["gemini", "groq"]
-    assert mk(llm_provider_order="groq,gemini") == ["groq", "gemini"]
+    assert mk() == ["groq", "gemini"]                                                    # the default since audit HZ-005
+    assert mk(llm_provider_order="gemini,groq") == ["gemini", "groq"]
     assert mk(llm_provider_order="groq") == ["groq", "gemini"]                           # a provider left out of the list is appended, never dropped
     assert mk(llm_provider_order="bogus, groq") == ["groq", "gemini"]
     assert [p.name for p in build_default_gateway(Settings(_env_file=None, groq_api_key="q", llm_provider_order="gemini,groq")).providers] == ["groq"]

@@ -7,6 +7,8 @@ export const getSession = (): Session | null => {
 };
 export const setSession = (s: Session) => sessionStorage.setItem(SK, JSON.stringify({ baseUrl: s.baseUrl.replace(/\/+$/, ""), key: s.key.trim() }));
 export const clearSession = () => { sessionStorage.removeItem(SK); window.dispatchEvent(new Event("hooze:logout")); };
+/** Forget a key that just failed to sign in (without touching an agency portal session in the same tab). */
+export const dropSession = () => sessionStorage.removeItem(SK);
 
 export class ApiError extends Error {
   constructor(public status: number, message: string, public detail?: unknown) { super(message); }
@@ -99,6 +101,7 @@ export interface BusinessConfig {
   communication: { tone: string; greeting: string; rules: string[]; mode: Mode };
   restrictions: { never_say: string[]; prohibited_claims: string[] };
   integrations: { payments: string | null; payments_connected: boolean; channel_connected: boolean };
+  inventory?: Record<string, unknown>;     // { source: "config" | "listings", ... } — managed by the platform's "enable listings" step
 }
 
 export const emptyConfig = (): BusinessConfig => ({
@@ -193,7 +196,14 @@ export const api = {
   discardReply: (id: string, did: string) => post(`${T(id)}/drafts/${did}/discard`),
   weeklyReport: (id: string) => get<WeeklyReport>(`${T(id)}/reports/weekly`),
   sendWeeklyReport: (id: string) => post<{ delivered: number }>(`${T(id)}/reports/weekly/send`),
+  // agency portal accounts (the client's own team signs in at /portal)
+  portalUsers: (id: string) => get<{ items: PortalAccount[] }>(`${PT(id)}/users`).then((r) => r.items),
+  createPortalUser: (id: string, b: { email: string; name: string; role: PortalAccount["role"]; phone?: string }) =>
+    post<{ user: PortalAccount; invite_path: string; expires_in_days: number }>(`${PT(id)}/users`, b),
+  portalUserLink: (id: string, uid: string, kind: "invite" | "reset") => post<{ path: string }>(`${PT(id)}/users/${uid}/${kind}-link`),
+  enableListings: (id: string, import_offerings = true) => post<{ imported: number; skipped: number; inventory_source: string }>(`${PT(id)}/listings/enable`, { preset: "real_estate", import_offerings }),
 };
+export interface PortalAccount { id: string; email: string; name: string | null; role: "owner" | "admin" | "agent" | "viewer"; is_active: boolean; invited: boolean; last_login_at: string | null; created_at: string }
 
 // ── the public demo page (no sign-in: the link's token is the key) ─────
 export const demoApiBase = (): string => ((import.meta.env.VITE_API_URL as string | undefined) || getSession()?.baseUrl || "").replace(/\/+$/, "");

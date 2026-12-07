@@ -25,6 +25,7 @@ describe("sign-in", () => {
     sessionStorage.clear();
     const user = userEvent.setup();
     render(<App client={makeQueryClient()} />);
+    await user.click(screen.getByRole("tab", { name: /hooze platform/i }));          // the sign-in page opens on the agency team's form
     await user.clear(screen.getByLabelText(/API address/i)); await user.type(screen.getByLabelText(/API address/i), BASE);
     await user.type(screen.getByLabelText(/Platform key/i), "wrong-key");
     await user.click(screen.getByRole("button", { name: /sign in/i }));
@@ -37,6 +38,7 @@ describe("sign-in", () => {
     sessionStorage.clear();
     const user = userEvent.setup();
     render(<App client={makeQueryClient()} />);
+    await user.click(screen.getByRole("tab", { name: /hooze platform/i }));
     await user.clear(screen.getByLabelText(/API address/i)); await user.type(screen.getByLabelText(/API address/i), "http://127.0.0.1:1");
     await user.type(screen.getByLabelText(/Platform key/i), "x");
     await user.click(screen.getByRole("button", { name: /sign in/i }));

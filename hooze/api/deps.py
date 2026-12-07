@@ -102,6 +102,9 @@ async def _principal(request: Request, x_api_key: Optional[str]) -> Principal:
     row = first(await c.pdb.table("api_keys").select("*").eq("key_hash", sha256_hex(x_api_key)).limit(1).execute())
     if not row or row.get("revoked_at"):
         raise HTTPException(401, "invalid API key")
+    tenant = first(await c.pdb.table("tenants").select("status").eq("id", row["tenant_id"]).limit(1).execute())
+    if not tenant or tenant.get("status") == "suspended":
+        raise HTTPException(403, "this business's account is suspended")      # a suspension must also stop its keys (audit HZ-021)
     role = row.get("role") or "staff"                       # unknown/missing => least privilege that can still work
     if role not in ("admin", "staff", "viewer"):
         role = "viewer"

@@ -126,6 +126,9 @@ class EvolutionAdapter:
             r = await c.post(f"{self.base_url}{path}/{self.instance}", json=payload, headers=self._headers())
         if r.status_code == 429:
             raise _RateLimited(f"Evolution {path} 429: {r.text[:200]}")
+        if 400 <= r.status_code < 500 and r.status_code not in (408, 425):
+            from hooze.channels.base import PermanentSendError
+            raise PermanentSendError(f"Evolution {path} {r.status_code}: {r.text[:200]}")
         if r.status_code not in (200, 201):
             raise RuntimeError(f"Evolution {path} {r.status_code}: {r.text[:200]}")
         return r.json() if r.content else {}

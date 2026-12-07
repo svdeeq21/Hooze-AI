@@ -14,6 +14,7 @@ import MenuTab from "./MenuTab";
 import PaymentsTab from "./PaymentsTab";
 import SettingsTab from "./SettingsTab";
 import TestChatTab from "./TestChatTab";
+import PortalTab from "./PortalTab";
 
 const route = getRouteApi("/clients/$tenantId");
 
@@ -38,6 +39,7 @@ export default function ClientPage() {
     // Always visible: it is where Paystack is connected, and that must be possible BEFORE going live
     // (a draft "order" config can't pass readiness without it, whatever the currently-live config is).
     t.push({ id: "payments", label: "Payments" });
+    t.push({ id: "portal", label: "Agency portal" });
     t.push({ id: "settings", label: "Settings" });
     return t;
   }, [hasBooking, goal, stats.data, drafts.data]);
@@ -62,6 +64,7 @@ export default function ClientPage() {
       {current === "orders" && <OrdersTab id={tenantId} currency={d.active_config?.config.identity.currency ?? "NGN"} />}
       {current === "menu" && <MenuTab id={tenantId} currency={d.active_config?.config.identity.currency ?? "NGN"} />}
       {current === "payments" && <PaymentsTab id={tenantId} />}
+      {current === "portal" && <PortalTab id={tenantId} detail={d} />}
       {current === "settings" && <SettingsTab id={tenantId} detail={d} />}
     </>
   );

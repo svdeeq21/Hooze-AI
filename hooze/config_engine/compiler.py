@@ -8,7 +8,7 @@ import re
 from hooze.kernel.phone import normalize_phone
 from dataclasses import dataclass, field
 
-from hooze.capabilities.knowledge import KnowledgeDoc
+from hooze.capabilities.knowledge import KnowledgeDoc, is_internal_key
 from hooze.config_engine.schema import BusinessConfig
 from hooze.packs import get_pack
 from hooze.payments.base import fmt_money
@@ -24,6 +24,16 @@ class Compiled:
 
 def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:60]
+
+
+def _unique(external_id: str, used: set) -> str:
+    """Two offerings whose names slug to the same 60 characters used to get the SAME id: the second overwrote the first, or the insert
+    crashed activation (audit HZ-002). The first keeps its id (no re-embedding for existing tenants); later ones get -2, -3, ..."""
+    eid, n = external_id, 2
+    while eid in used:
+        eid, n = f"{external_id}-{n}", n + 1
+    used.add(eid)
+    return eid
 
 
 def _hours_text(hours: dict) -> str:
@@ -72,6 +82,7 @@ def compile_config(bc: BusinessConfig, version: int = 1) -> Compiled:
 
     docs: list[KnowledgeDoc] = []
     catalog: list[dict] = []
+    used: set[str] = set()
     for o in bc.offerings:
         price = fmt_money(o.price_minor, idt.currency) if o.price_minor is not None else (o.price_note or "Price on request")
         if bc.sales_process.goal == "order":
@@ -79,11 +90,14 @@ def compile_config(bc: BusinessConfig, version: int = 1) -> Compiled:
                             "media": [{"type": media_type(u), "url": u} for u in o.media], "delivery_url": o.delivery_url,
                             "groups": [{"name": g.name, "selection": g.selection, "required": g.required, "max_selections": g.max_included,
                                         "options": [{"name": c.name, "price_minor": c.price_minor} for c in g.options]} for g in o.option_groups]})
+        elif bc.inventory.source == "listings":
+            continue            # the inventory lives in the listings table (portal); the config list is only an import source then
         else:
-            data = {"price": price, **o.details, **({"url": o.url} if o.url else {}), **({"price_minor": o.price_minor} if o.price_minor is not None else {})}
-            body = " ".join(filter(None, [o.description, *(f"{k}: {v}" for k, v in o.details.items()), f"Price: {price}"]))
-            docs.append(KnowledgeDoc(external_id=f"offering:{_slug(o.name)}", kind="offering", title=o.name, content=body, data=data,
+            public = {k: v for k, v in o.details.items() if not is_internal_key(k)}       # notes / commission never reach a customer (HZ-003)
+            data = {"price": price, **public, **({"url": o.url} if o.url else {}), **({"price_minor": o.price_minor} if o.price_minor is not None else {})}
+            body = " ".join(filter(None, [o.description, *(f"{k}: {v}" for k, v in public.items()), f"Price: {price}"]))
+            docs.append(KnowledgeDoc(external_id=_unique(f"offering:{_slug(o.name)}", used), kind="offering", title=o.name, content=body, data=data,
                                      media=[{"type": media_type(u), "url": u} for u in o.media]))
     for f in bc.faqs:
-        docs.append(KnowledgeDoc(external_id=f"faq:{_slug(f.question)}", kind="faq", title=f.question, content=f.answer))
+        docs.append(KnowledgeDoc(external_id=_unique(f"faq:{_slug(f.question)}", used), kind="faq", title=f.question, content=f.answer))
     return Compiled(runtime=runtime, knowledge_docs=docs, catalog=catalog)

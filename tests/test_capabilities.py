@@ -125,6 +125,31 @@ async def test_booking_request_notifies_staff_keeps_customer_words_and_moves_sta
     assert w.db.rows("conversations")[0]["state"] == "BOOKED"
 
 
+async def test_asking_again_updates_the_request_instead_of_making_a_second_one(re_world):
+    """HZ-026: a customer who asks again (often with a new time) must not leave the team two requests for the same thing."""
+    w = re_world
+    await _request(w)
+    await _request(w, when="Sunday 4pm")                                  # changed their mind about the time
+    (b,) = bookings(w)
+    assert b["status"] == "pending" and b["preferred_text"] == "Sunday 4pm"
+    assert "updated your inspection request" in w.last_reply() and "Sunday 4pm" in w.last_reply()
+    alert = w.last_reply(STAFF)
+    assert "CHANGED" in alert and "Was: Saturday 2pm" in alert and "Sunday 4pm" in alert
+    await _request(w, when="Sunday 4pm")                                  # the very same request again
+    assert len(bookings(w)) == 1 and "already with the team" in w.last_reply()
+    await _request(w, subject="Asokoro Duplex")                           # a different property IS a new request
+    assert len(bookings(w)) == 2
+
+
+async def test_suggested_time_counts_from_the_pipeline_clock_not_the_machine(re_world):
+    """"Saturday" means the Saturday after the conversation's own today (the turn clock), as the rest of the turn sees it."""
+    w = re_world
+    await _request(w)
+    (b,) = bookings(w)
+    today = w.clock()
+    assert 0 < (datetime.fromisoformat(b["suggested_at"]) - today).days < 7
+
+
 async def test_unparseable_time_has_no_guess_and_no_fake_precision(re_world):
     w = re_world
     await _request(w, when="whenever you're free")

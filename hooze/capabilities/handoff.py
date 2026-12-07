@@ -84,6 +84,9 @@ class HandoffCapability(Capability):
         await self.ctx.outbox.notify_staff(
             f"🔔 Human needed ({reason})\n{name} — +{turn.contact['phone']}\nStage: {turn.state or turn.conversation.get('state')}\n"
             f"Known: {detail}\nReply RESUME {turn.contact['phone']} to hand the chat back to the assistant.")
+        leads = (turn.capabilities or {}).get("leads")
+        if leads:
+            await leads.on_escalation(turn, reason)           # portal: urgent lead + in-app notification (best-effort)
 
     async def gate(self, turn) -> Optional[GateResult]:
         if any(re.search(p, turn.text, re.I) for p in self._patterns()):
