@@ -7,7 +7,7 @@ from hooze.config_engine.activation import activate
 from hooze.config_engine.compiler import compile_config
 from hooze.config_engine.schema import *
 from hooze.config_engine.validator import validate
-from tests.conftest import STAFF, food_config, make_world, realestate_config
+from tests.conftest import STAFF, food_config, knowledge_config, make_world, realestate_config
 
 
 def codes(report, kind="blocking"): return {i.code for i in getattr(report, kind)}
@@ -61,7 +61,9 @@ def test_same_goal_same_machinery_industry_is_only_a_label():
 
 
 def test_goals_select_different_capability_sets():
-    assert set(compile_config(realestate_config()).runtime.capabilities) == {"handoff", "qualification", "knowledge", "booking", "nudges", "leads"}
+    # properties are searched like live listings (config_engine/offerings_inventory.py); any other catalogue keeps the record search
+    assert set(compile_config(realestate_config()).runtime.capabilities) == {"handoff", "listings", "qualification", "knowledge", "booking", "nudges", "leads"}
+    assert set(compile_config(knowledge_config()).runtime.capabilities) == {"handoff", "qualification", "knowledge", "booking", "nudges", "leads"}
     assert set(compile_config(food_config()).runtime.capabilities) == {"handoff", "ordering", "availability"}
 
 

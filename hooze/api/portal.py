@@ -192,8 +192,9 @@ async def forgot_password(body: ForgotIn, request: Request):
 def _branding(cfg) -> dict:
     caps = (cfg.capabilities if cfg else {}) or {}
     inv = caps.get("listings") or {}
+    live = bool(inv) and inv.get("source") != "offerings"          # properties searched from the configuration are still managed there
     return {"business_name": cfg.persona.business_name if cfg else "", "timezone": cfg.timezone if cfg else "Africa/Lagos", "currency": cfg.currency if cfg else "NGN",
-            "inventory_source": "listings" if "listings" in caps else "config", "noun": inv.get("noun") or "listing",
+            "inventory_source": "listings" if live else "config", "noun": inv.get("noun") or "listing",
             "booking_label": (caps.get("booking") or {}).get("subject_label") or "inspection", "booking_enabled": "booking" in caps,
             "categories": list((inv.get("categories") or {}).keys()), "item_types": list((inv.get("item_types") or {}).keys()),
             "attributes": [{k: a.get(k) for k in ("name", "label", "type", "values", "public")} for a in inv.get("attributes") or []],
@@ -397,7 +398,7 @@ async def match_leads_later(c, tid: str, db, background: BackgroundTasks, listin
         return
     cfg = await c.configs.load_active(tid)
     lc = (cfg.capabilities or {}).get("listings") if cfg else None
-    if lc:
+    if lc and lc.get("source") != "offerings":
         background.add_task(alert_matching_leads, db, Inv.from_config(lc, cfg.currency), listing_ids, events=c.events, source=source)
 
 
@@ -1372,23 +1373,23 @@ async def platform_enable_listings(tenant_id: str, body: EnableListingsIn, reque
     try:
         if body.import_offerings:
             have = {r["ref"] for r in ((await db.table("listings").select("ref").execute()).data or [])}
-            inv = preset["inventory"]
-            attr_names = {a.name for a in inv.attributes}
+            from hooze.capabilities.knowledge import is_internal_key
+            from hooze.config_engine.offerings_inventory import offering_to_listing
+            inv = Inv.from_config(preset["inventory"].model_dump(exclude={"source", "match_offerings"}), bc.identity.currency)
             for o in bc.offerings:
-                ref = ("CFG-" + _slug(o.name))[:80]
+                ref = ("CFG-" + _slug(o.name))[:80]                    # stable: running this twice never copies a property twice
                 if ref in have:
                     skipped += 1; continue
-                d = {k.strip().lower().replace(" ", "_"): v for k, v in o.details.items()}
-                from hooze.capabilities.knowledge import is_internal_key
+                # the same reading of an offering as the assistant's search uses (config_engine/offerings_inventory.py): rent or sale,
+                # type, area, bedrooms, features. The agency's other details go into the description, internal ones into the notes.
+                l = offering_to_listing(o, inv, bc.identity.currency, oid="")
                 internal = "\n".join(f"{k}: {v}" for k, v in o.details.items() if is_internal_key(k)) or None
-                cat = next((k for k, ws in inv.categories.items() for w in [k, *ws] if w in (o.category or "").lower() or w == str(d.get("type", "")).lower()), None)
-                itype = next((k for k, ws in inv.item_types.items() for w in [k, *ws] if re.search(rf"\b{re.escape(w)}\b", o.name.lower())), None)
+                desc = "\n".join(x for x in [l["description"], "\n".join(l["facts"])] if x)
                 await db.table("listings").insert({
-                    "ref": ref, "title": o.name, "description": o.description, "category": cat, "item_type": itype, "status": "available",
-                    "price_minor": o.price_minor, "currency": bc.identity.currency, "location": d.get("location") or d.get("area"), "city": d.get("city"),
-                    "attributes": {k: v for k, v in d.items() if k in attr_names and not is_internal_key(k)},
-                    "features": [], "media": [{"type": "video" if u.lower().split("?")[0].endswith((".mp4", ".mov")) else "image", "url": u} for u in o.media],
-                    "url": o.url or None, "internal_notes": internal}).execute()
+                    "ref": ref, "title": l["title"], "description": desc, "category": l["category"], "item_type": l["item_type"], "status": "available",
+                    "price_minor": l["price_minor"], "price_period": l["price_period"], "currency": bc.identity.currency, "location": l["location"],
+                    "city": l["city"], "attributes": l["attributes"], "features": l["features"], "media": l["media"], "url": l["url"],
+                    "internal_notes": internal}).execute()
                 created += 1
         if bc.inventory.source != "listings":
             bc.inventory = preset["inventory"].model_copy(deep=True)

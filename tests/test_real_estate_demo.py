@@ -30,13 +30,14 @@ def agency() -> BusinessConfig:
 
 
 def ref_for(system: str, title: str) -> str:
-    m = re.search(r"\[(K\d+)\] " + re.escape(title), system)
-    assert m, f"{title} is not in RELEVANT RECORDS:\n{system[system.find('RELEVANT RECORDS'):][:800]}"
+    # the agency's properties are searched like live listings (config_engine/offerings_inventory.py): L refs, share_listing
+    m = re.search(r"\[(L\d+)\] " + re.escape(title), system)
+    assert m, f"{title} is not in the PROPERTY SEARCH:\n{system[system.find('PROPERTY SEARCH'):][:1200]}"
     return m.group(1)
 
 
 def share(title: str, reply: str = "Here you go!"):
-    return lambda system, prompt: Interpretation(reply=reply, intent="question", actions=[Action(function="share_item", args={"ref": ref_for(system, title)})])
+    return lambda system, prompt: Interpretation(reply=reply, intent="question", actions=[Action(function="share_listing", args={"ref": ref_for(system, title)})])
 
 
 async def test_the_lekki_demo_shows_the_listing_with_photos_link_and_brochure_instead_of_handing_off():
@@ -51,7 +52,7 @@ async def test_the_lekki_demo_shows_the_listing_with_photos_link_and_brochure_in
     w.llm.say(f"The {IKATE} in Ikate, Lekki is ₦450m and fits. Would you like to see the details and photos?", ("record_slots", {"slots": {"budget": "500 million"}}))
     await w.send("500 million should do")
     # "500 million" says nothing about Lekki; the search now also uses what the customer already told us
-    assert re.search(r"\[K\d+\] " + IKATE, w.llm.calls[-1]["system"])
+    assert re.search(r"\[L\d+\] " + IKATE, w.llm.calls[-1]["system"])
     assert "2 photos, 1 video, 1 document on file" in w.llm.calls[-1]["system"]
 
     w.llm.script.append(share(IKATE))

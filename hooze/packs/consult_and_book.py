@@ -72,11 +72,20 @@ def _caps(bc) -> dict:
     if any(o.url for o in bc.offerings):
         card.append({"field": "url", "fmt": "🔗 {v}"})      # the listing's own page/brochure link: it was stored but never shown on the card
     caps: dict = {}
+    knowledge = {"top_k": 5, "threshold": 0.30, "card_fields": card, "share_media": True}
     if bc.inventory.source == "listings":
         # FIRST, so its reading of the latest message (budget, area, "the second one") is in the slots before qualification asks anything
-        caps["listings"] = {**bc.inventory.model_dump(exclude={"source"}), "max_media": 4}
+        caps["listings"] = {**bc.inventory.model_dump(exclude={"source", "match_offerings"}), "max_media": 4}
+    else:
+        from hooze.config_engine.offerings_inventory import offerings_listings_caps
+        from_offerings = offerings_listings_caps(bc)
+        if from_offerings:
+            # properties typed into the configuration get the same structured search as live listings (demo review, Dec 2026); the
+            # knowledge search keeps the FAQs and policies, without the properties a second time under other refs
+            caps["listings"] = from_offerings
+            knowledge["skip_kinds"] = ["offering"]
     caps |= {"qualification": {"slots": slots, "stuck_after_user_messages": bc.stuck_after_user_messages},
-            "knowledge": {"top_k": 5, "threshold": 0.30, "card_fields": card, "share_media": True},
+            "knowledge": knowledge,
             "nudges": {"enabled": True, "dry_run": True, "window": [8, 20], "max_steps": 3}}   # dry-run until reviewed on real conversations
     if bc.booking.enabled:
         caps["booking"] = {"subject_label": bc.booking.subject_label}
@@ -86,5 +95,5 @@ def _caps(bc) -> dict:
 
 PACK = Pack(goal="consult_and_book", playbook=PLAYBOOK, capabilities=_caps,
             intents=["greeting", "question", "booking", "objection", "human_request", "not_interested", "other"],
-            rules=["Ground every recommendation in RELEVANT RECORDS. If the customer's requirement isn't met by a record, say so plainly and offer the closest fit as a choice.",
+            rules=["Ground every recommendation in the records in CONTEXT (PROPERTY SEARCH or RELEVANT RECORDS). If nothing meets the customer's requirement, say so plainly and walk them through the closest real options; never offer to search further.",
                    "Do not push a booking before the customer has seen a record and shown clear interest; once they do, move straight to booking."])

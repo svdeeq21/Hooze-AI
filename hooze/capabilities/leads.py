@@ -229,6 +229,20 @@ class LeadsCapability(Capability):
         except Exception as e:
             await _warn_once(turn.events, "leads_waiting", turn.tenant_id, e)
 
+    async def on_team_note(self, turn, text: str) -> None:
+        """The assistant noted something for the team without handing over: it goes on the lead's timeline and to the portal's bell."""
+        if is_test_chat(turn):
+            return
+        try:
+            name = turn.contact.get("display_name") or ("+" + turn.contact.get("phone", ""))
+            lead = await lead_for_contact(turn.db, turn.contact["id"])
+            if lead:
+                await lead_event(turn.db, lead["id"], "note", actor_type="assistant", data={"text": text})
+            await notify(turn.db, kind="assistant_note", title=f"Note about {name}", body=text, link=f"/conversations?c={turn.conversation['id']}",
+                         user_id=(lead or {}).get("assigned_user_id"), events=turn.events)
+        except Exception as e:
+            await _warn_once(turn.events, "leads_note", turn.tenant_id, e)
+
     async def on_escalation(self, turn, reason: str) -> None:
         """A customer needs a person: the lead becomes URGENT and everyone in the agency sees it (audit HZ-015)."""
         try:

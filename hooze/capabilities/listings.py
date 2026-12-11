@@ -29,8 +29,9 @@ from functools import lru_cache
 from datetime import datetime
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from hooze.capabilities import consult
 from hooze.capabilities.base import Capability, register
 from hooze.capabilities.qualification import normalize_money
 from hooze.payments.base import fmt_money
@@ -705,8 +706,11 @@ def public_facts(l: dict, inv: Inv) -> list[str]:
         v = attrs.get(a["name"])
         if v not in (None, "", []) and _norm(v) not in {"-", "n/a"}:
             out.append(f"{a.get('label') or a['name']}: {v}")
-    if l.get("features"):
+    if l.get("features") and not l.get("facts"):
         out.append("Features: " + ", ".join(l["features"]))
+    # a property typed into the configuration carries the agency's own words for its other details (fees, estate, "Swimming pool: Yes"),
+    # which say more than the matching keys ("pool, bq") and would only repeat them
+    out += [f for f in l.get("facts") or [] if isinstance(f, str) and f.strip()]
     return out
 
 
@@ -732,22 +736,62 @@ def card_text(l: dict, inv: Inv, match: Optional[Match] = None) -> str:
     return "\n".join(lines)
 
 
+def want_phrase(req: dict, inv: Inv) -> str:
+    """What they were looking for, as a person says it: "a duplex to buy in Ikoyi"; "" when nothing was said."""
+    if not has_criteria(req):
+        return ""
+    groups = req_groups(req)
+    kind = types_phrase(groups) if groups else inv.noun
+    art = "an" if kind[:1].lower() in "aeiou" else "a"
+    cat = {"rent": " to rent", "sale": " to buy", "shortlet": " as a shortlet"}.get(req.get("category") or "", "")
+    locs = req.get("locations") or []
+    where = f" in {' or '.join(x.title() for x in locs[:2])}" if locs else ""
+    return f"{art} {kind}{cat}{where}"
+
+
 def context_line(ref: str, m: Match, inv: Inv) -> str:
     l = m.listing
     where = ", ".join(x for x in (l.get("location"), l.get("city")) if x)
-    facts = guards.record_text("; ".join(public_facts(l, inv)), 400)
+    all_facts = public_facts(l, inv)
+    notes = [f.split(":", 1)[1].strip().rstrip(".") for f in all_facts if f.startswith("Price details:")]
+    facts = guards.record_text("; ".join(f for f in all_facts if not f.startswith("Price details:")), 400).rstrip(".")
+    price = price_text(l, inv.currency) + (f" (the agency's price note, word for word: \"{guards.record_text(notes[0], 200)}\")" if notes else "")
     desc = guards.record_text(l.get("description") or "", 220)
     kind = " ".join(x for x in (l.get("item_type"), f"for {l['category']}" if l.get("category") else None) if x)
-    media = sum(1 for x in l.get("media") or [] if isinstance(x, dict) and x.get("url"))
+    sendable = [x for x in l.get("media") or [] if isinstance(x, dict) and x.get("url")]
+    n = {k: sum(1 for x in sendable if (x.get("type") or "image") == k) for k in ("image", "video", "document")}
+    media = ", ".join(f"{c} {w}{'s' if c != 1 else ''}" for c, w in ((n["image"], "photo"), (n["video"], "video"), (n["document"], "document")) if c)
     verdict = ("EXACT MATCH for every must-have" if m.level == "exact" else "CLOSE, NOT EXACT — " + "; ".join(m.diffs))
     extra = (f" Nice-to-haves it has: {', '.join(m.has_nice)}." if m.has_nice else "") + (f" Nice-to-haves NOT on file: {', '.join(m.missing_nice)}." if m.missing_nice else "")
-    return (f"[{ref}] {guards.record_text(l['title'], 200)} — {kind or inv.noun}, {where or 'area not stated'} — {price_text(l, inv.currency)}. {verdict}.{extra}"
-            f" Facts: {facts or 'none beyond the above'}. {desc} [{media} photo/video file(s) on file]")
+    return (f"[{ref}] {guards.record_text(l['title'], 200)} — {kind or inv.noun}, {where or 'area not stated'} — {price}. {verdict}.{extra}"
+            f" Facts: {facts or 'none beyond the above'}. {desc} [{media + ' on file (share_listing sends them)' if media else 'no photos/videos/documents on file'}]")
 
 
 # ── the capability ─────────────────────────────────────────────────────────────
 _VOCAB: dict[str, tuple[float, set]] = {}
 VOCAB_TTL = 120.0
+# a search the assistant is NOT doing: it has every record in front of it. "I'll confirm with the team" (a detail not on file) stays allowed.
+NARRATION = [r"\b(i|we)\s*(can|could|will|'ll|shall|would be happy to|am going to|'m going to)\s+(also\s+)?(look|search|hunt|source|scout|explore|"
+             r"find (you )?(something|some|other|more|options|a)|check (for|other|nearby|surrounding|more|what else|around))\b",
+             r"\b(let me|allow me to|i'?ll go ahead and)\s+(look|search|hunt|source|scout|explore|find (you )?(something|some|other|more|options)|"
+             r"check (for|other|nearby|surrounding|more|what else|around))\b",
+             r"\bforward(ing)? (your|the|this) (request|requirements?|details|enquiry|inquiry|search)\b",
+             r"\b(pass|send)(ing)? (your|the|this) (request|requirements?|search) (on |over )?to\b",
+             r"\b(source|scout)\s+(for\s+)?(suitable|some|more|other|options|properties)\b",
+             r"\b(explore|check|look (at|into|around)|search|consider)\s+(the\s+)?(nearby|surrounding|neighbou?ring|close-?by|other)\s+(areas?|locations?|neighbou?rhoods?|estates?)\b",
+             r"\b(something|options?|properties|listings?|one)\s+(near|close to)\s+(you|your (area|location))\b",
+             r"\bkeep an eye out\b", r"\b(get|come) back to you (with|once) (some|more|options|listings|properties|what)\b"]
+INTERNAL_WORDS = re.compile(r"\b(public|live|internal|verified)\s+(listings?|inventory|records?|database)\b", re.I)
+NEGATED = re.compile(r"\b(don'?t|do not|doesn'?t|does not|didn'?t|no|not|isn'?t|aren'?t|without|couldn'?t|can'?t|cannot|haven'?t|none)\b", re.I)
+PHOTO_WORDS = re.compile(r"\b(photos?|pictures?|pics?|images?|videos?|see (it|inside|the inside|the interior|how it looks)|look inside|what it looks like)\b", re.I)
+# the card has already gone out above the reply: "I'll send the details" under it is narration of something done
+SEND_TALK = [r"\b(i'?ll|i will|let me|i'?m|i am|i'?m going to|i shall)\s+(now\s+|go ahead and\s+)?(send|sending|share|sharing|forward|forwarding)\b"]
+# talk about the system instead of the answer ("No other charges are listed", "the listing doesn't say"): a detail not on file is confirmed with the team
+RECORD_TALK = [r"\b(isn'?t|is not|aren'?t|are not|no (?:other |extra |additional |further |more )?[a-z]+ (?:is|are))\s+(listed|mentioned|stated|specified|indicated)"
+               r"(\s+(in|on)\s+(the|our|its)\s+(listing|record|records|card|file|details))?\s*([.!,;]|$)",
+               r"\b(the|this|our|its) (listing|record|card|file|database|system)s? (doesn'?t|does not|don'?t|do not) (say|mention|specify|list|include|show|state)\b",
+               r"\bour (records|system|database|listings?) (show|shows|say|says|indicate|indicates)\b"]
+OVERVIEW_ALL = 12               # "what do you have?": up to this many are all named; more get a picture and five different ones
 
 
 def forget_vocab(tenant_id: str) -> None:
@@ -763,6 +807,13 @@ class _Ref(BaseModel):
 
 
 class _Req(BaseModel):
+    @field_validator("item_types", "locations", "must_have_features", "nice_to_have_features", "clear", mode="before", check_fields=False)
+    @classmethod
+    def _one_is_a_list(cls, v):
+        if isinstance(v, str):
+            return [x.strip() for x in re.split(r"\s*(?:,|/|\bor\b)\s*", v) if x.strip()] or None
+        return v
+
     category: Optional[str] = None
     item_types: Optional[list[str]] = None
     locations: Optional[list[str]] = None
@@ -771,6 +822,8 @@ class _Req(BaseModel):
     must_have_features: list[str] = Field(default_factory=list)
     nice_to_have_features: list[str] = Field(default_factory=list)
     clear: list[str] = Field(default_factory=list)
+    who_for: Optional[str] = None          # "self" | "client"
+    purpose: Optional[str] = None          # why they need it, in a few words ("family of five, kids' school in Yaba")
 
 
 @register
@@ -786,24 +839,39 @@ class ListingsCapability(Capability):
         a = turn.contact.get("attributes") or {}
         return {"req": {**empty_req(), **(a.get("listing_req") or {})}, "mem": {"shown": [], "focus": None, "rejected": [], "snap": {}, **(a.get("listing_mem") or {})}}
 
+    @property
+    def items(self) -> Optional[list[dict]]:
+        """The records themselves, when they come with the configuration (properties typed into it: config_engine/offerings_inventory.py)
+        instead of the listings table. Small catalogues, searched in memory with the same rules."""
+        return self.config.get("items") if self.config.get("source") == "offerings" else None
+
     async def _vocab(self, turn) -> set:
         hit = _VOCAB.get(turn.tenant_id)
-        if hit and time.monotonic() - hit[0] < VOCAB_TTL:
+        if hit and time.monotonic() - hit[0] < VOCAB_TTL and self.items is None:
             return hit[1]
         words: set = set()
         for k, vs in self.inv.nearby.items():
             words.add(k); words.update(vs)
+
+        def add(r: dict) -> None:
+            for f in ("location", "city"):
+                v = _norm(r.get(f))
+                if v and len(v) >= 3:
+                    words.add(v)
+                    for part in re.split(r"\s*[,/]\s*", v):
+                        if len(part) >= 3:
+                            words.add(part)
+
+        if self.items is not None:
+            for r in self.items:
+                add(r)
+            _VOCAB[turn.tenant_id] = (time.monotonic(), words)
+            return words
         start = 0
         while start < 20_000:                                   # paged: a PostgREST page is capped at 1,000 rows
             rows = (await turn.db.table("listings").select("location, city").neq("status", "archived").range(start, start + 999).execute()).data or []
             for r in rows:
-                for f in ("location", "city"):
-                    v = _norm(r.get(f))
-                    if v and len(v) >= 3:
-                        words.add(v)
-                        for part in re.split(r"\s*[,/]\s*", v):
-                            if len(part) >= 3:
-                                words.add(part)
+                add(r)
             if len(rows) < 1000:
                 break
             start += 1000
@@ -814,6 +882,8 @@ class ListingsCapability(Capability):
         ids = [i for i in dict.fromkeys(ids) if i]
         if not ids:
             return {}
+        if self.items is not None:
+            return {r["id"]: r for r in self.items if r["id"] in ids}
         rows = (await turn.db.table("listings").select("*").in_("id", ids).execute()).data or []
         return {r["id"]: r for r in rows}
 
@@ -827,6 +897,8 @@ class ListingsCapability(Capability):
         mention those areas or the ones next to them are read (in_area=False: all areas, for "the same thing elsewhere"). The lead
         simulation showed why: with 1,800 listings the newest 1,000 of a category left matches in the asked-for area unread."""
         inv = self.inv
+        if self.items is not None:
+            return self._candidates_in_memory(req, any_price=any_price, in_area=in_area)
         q = turn.db.table("listings").select("*").eq("status", "available")
         if req.get("category"):
             q = q.eq("category", req["category"])
@@ -838,6 +910,21 @@ class ListingsCapability(Capability):
             if f:
                 q = q.or_(f)
         return (await q.order("updated_at", desc=True).limit(self.cap).execute()).data or []
+
+    def _candidates_in_memory(self, req: dict, *, any_price: bool, in_area: bool) -> list[dict]:
+        """_candidates over the configuration's own records: the same filters (evaluate() still decides)."""
+        inv = self.inv
+        out = [r for r in self.items or [] if r.get("status", "available") == "available"]
+        if req.get("category"):
+            out = [r for r in out if r.get("category") == req["category"]]
+        if req.get("max_price_minor") and not any_price:
+            cap = int(req["max_price_minor"] * (1 + inv.price_tolerance))
+            out = [r for r in out if r.get("price_minor") is not None and r["price_minor"] <= cap]
+        locs = req.get("locations") or []
+        if in_area and locs:
+            terms = [*locs, *(n for x in locs for n in inv.nearby.get(x, [])), *(n for x in locs for n in inv.around.get(x, []))]
+            out = [r for r in out if any(_has_word(_norm(" ".join(str(r.get(c) or "") for c in ("location", "city", "title"))), t) for t in terms)]
+        return out[: self.cap]
 
     def _sync_from_slots(self, turn, req: dict, mem: dict) -> None:
         """A budget / area / purpose the model recorded with record_slots (and the parser missed) still reaches the requirements."""
@@ -865,6 +952,19 @@ class ListingsCapability(Capability):
                 if c:
                     req["category"] = c
         mem["snap"] = snap
+
+    async def _forget_search_slots(self, turn) -> None:
+        """The qualification answers that describe the SEARCH (budget, area, buy/rent, kind, size), removed on "start over"."""
+        specs = ((turn.config.capabilities.get("qualification") or {}).get("slots") or [])
+        attrs = dict(turn.contact.get("attributes") or {})
+        slots = dict(attrs.get("slots") or {})
+        search = {s.get("name") for s in specs if s.get("type") == "money"
+                  or re.search(r"location|area|city|neighbou?rhood|budget|price|transaction|category|rent|buy|type|interest|bedroom|size|property", s.get("name") or "", re.I)}
+        if not any(k in slots for k in search):
+            return
+        attrs["slots"] = {k: v for k, v in slots.items() if k not in search}
+        turn.contact["attributes"] = attrs
+        await turn.store.set_contact(turn.contact["id"], attributes=attrs)
 
     async def _sync_to_slots(self, turn, req: dict, mem: dict) -> None:
         """...and what the parser understood is written to the qualification slots, so the assistant is never told to ask it again."""
@@ -923,6 +1023,8 @@ class ListingsCapability(Capability):
             # while "the Ajah one" could mean two options, none of them is "being discussed" (the model must ask, not carry on with the old one)
             focus = shown_rows.get(mem.get("focus")) if mem.get("focus") and not p.ambiguous else None
             # relative changes need a reference point: the property under discussion, else the current requirement
+            if p.bigger and (consult.who_for_in(turn.text) or re.search(r"\b(family|kids|children|relocat\w*|wife|husband|parents|household)\b", turn.text or "", re.I)):
+                p.bigger = False                       # "it's for me, my family needs more space" says why, it doesn't ask for a bigger one
             if p.bigger:
                 num = next((a for a in inv.attributes if a.get("type") == "number" and a.get("match") == "min" and a.get("words")), None)
                 if num:
@@ -930,10 +1032,31 @@ class ListingsCapability(Capability):
                     if base:
                         req.setdefault("attrs", {})[num["name"]] = {"value": base + 1}; p.changed.append(f"{num['name']}={base + 1:g}")
             if p.cheaper:
-                ref_price = (focus or {}).get("price_minor") or req.get("max_price_minor")
-                if ref_price:
-                    req["max_price_minor"] = int(ref_price * 0.9); p.changed.append("budget lowered")
+                mx = req.get("max_price_minor")
+                if (focus or {}).get("price_minor"):
+                    new = int(focus["price_minor"] * 0.9)
+                    new = min(new, mx) if mx else new
+                elif mx and any((r.get("price_minor") or mx + 1) <= mx for r in shown_rows.values()):
+                    new = int(mx * 0.9)                        # they saw options within the budget and want cheaper still
+                else:
+                    new = None                                 # everything they saw was already above the budget they gave: it stands
+                if new and new != mx:
+                    req["max_price_minor"] = new; p.changed.append("budget lowered")
             await self._sync_to_slots(turn, req, mem)
+            if p.reset:
+                # "no, I want to start over" kept Lekki (demo review, Dec 2026): the details recorded for the old search go too, and the options
+                # shown. Who it's for and why stay: that is about the person, not the search.
+                mem["shown"], mem["focus"], mem["snap"], mem["asks"] = [], None, {}, 0
+                mem.pop("shown_any", None)
+                await self._forget_search_slots(turn)
+                turn.scratch["listing_reset"] = True
+            # who it is for and why they need it (capabilities/consult.py): the customer's own words, kept for the whole chat
+            who = consult.who_for_in(turn.text)
+            if who and mem.get("who") != who:
+                mem["who"] = who; p.changed.append("for a client" if who == "client" else "for themselves")
+            purpose = consult.purpose_in(turn.text)
+            if purpose and not mem.get("purpose") and mem.get("who") != "client":
+                mem["purpose"] = purpose
             # buy or rent not said: search the one market the kind (or the budget) points to, and say so (never saved as what they want)
             eff, implied, why, pool_all = req, None, "", None
             if has_criteria(req) and not req.get("category") and len(inv.categories) > 1:
@@ -955,6 +1078,8 @@ class ListingsCapability(Capability):
         shown_exact = recommend.pick_varied(exact, 4, inv)    # out of many, four that differ from each other (the best one always first)
         top = (shown_exact + close[: max(2, 5 - len(shown_exact))])[:5]
         instead: list[str] = []
+        closest: list[Match] = []
+        floor: Optional[str] = None
         if has_criteria(req) and not exact:
             try:                                              # a general picture of what IS there; a failure here never costs the match list
                 if pool_all is not None:
@@ -969,6 +1094,13 @@ class ListingsCapability(Capability):
                     pool = pool + [l for l in away if l["id"] not in seen]
                 instead = recommend.no_match_block(pool, eff, inv, rejected=set(mem.get("rejected") or []), describe=describe_req,
                                                    partial=away_partial)
+                # the closest REAL options, from everything of this kind (any area, any price): named, with what is different
+                wide = await self._candidates(turn, eff, any_price=True, in_area=False)
+                seen = {l["id"] for l in wide}
+                everything = wide + [l for l in pool if l["id"] not in seen]
+                rejected_ids = set(mem.get("rejected") or [])
+                closest = recommend.closest_options(everything, eff, inv, rejected=rejected_ids, known=close)
+                floor = recommend.lowest_price_line([l for l in everything if l["id"] not in rejected_ids], eff, inv)
             except Exception as e:
                 await turn.events.warn("LISTINGS_OVERVIEW_FAILED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, error=str(e)[:200])
         refs: dict[str, dict] = {}
@@ -984,6 +1116,9 @@ class ListingsCapability(Capability):
             lines.append(f"NOT SAID which of {' / '.join(inv.categories)}: searched {implied.upper()} only, because {why}. "
                          + (f"Nothing to check: don't ask whether it's {' or '.join(inv.categories)}." if settled
                             else "If it matters, check it lightly as you answer; don't hold the answer back for it."))
+        if p.reset:
+            lines.append("THEY STARTED OVER: the earlier search (area, budget, kind) is gone. Don't bring any of it back unless they say it again; "
+                         "ask what they're looking for now, in one question, or answer what they just asked.")
         if p.unknown_place:
             lines.append(f"AREA WITH NO RECORDS: they asked for \"{guards.record_text(p.unknown_place, 40)}\", and no {inv.noun} on file is there (it may not be "
                          "covered, or be spelled differently). Say so plainly, never suggest you have something there, and offer the picture below. "
@@ -998,20 +1133,36 @@ class ListingsCapability(Capability):
             r = f"L{n}"
             refs[r], verdicts[r] = m.listing, m
             return r
+        lead = consult.mode(mem, req, text=turn.text, criteria=has_criteria(req))
+        turn.scratch["lead_mode"] = lead
+        turn.scratch["lead_purpose"] = mem.get("purpose")
+        holding = lead in ("ask_who", "consult")             # this message asks who / why first: the options are for the next one
         if has_criteria(req):
-            if top:
+            if exact:
                 lines.append(f"MATCHES ({'at least ' if partial else ''}{len(exact)} exact, {len(close)} close):")
                 summary = recommend.many_summary(exact, inv, partial=partial)
                 if summary:
                     lines.append(summary)
                 for m in top:
                     lines.append(context_line(add(m), m, inv))
-                if not exact and instead:
-                    lines.append("No EXACT match. If one CLOSE option above differs only a little, you may name it as the nearest option; "
-                                 "otherwise lead with the general picture below.")
+            elif closest:
+                # nothing fits: the assistant takes charge with the closest REAL options (demo review, Dec 2026: it offered to "check surrounding
+                # areas" and "find something near you with the same budget" while it already had the full list)
+                lines.append(f"MATCHES: none exact — no available {inv.noun} meets every requirement.")
+                lines.append("CLOSEST WE HAVE — real records, nearest first; name these, each with how it differs:")
+                for m in closest:
+                    m.level = "close"
+                    lines.append(context_line(add(m), m, inv))
+                if floor:
+                    lines.append(floor)
+                lines += instead
+                lines.append(("WHEN YOU PRESENT (NOT in this message: first the question under HOW TO LEAD THIS TURN) — " if holding else "") + recommend.TAKEOVER)
             else:
                 lines.append(f"MATCHES: none. No available {inv.noun} meets these requirements — do not invent options.")
-            lines += instead
+                kinds = recommend.inventory_at_a_glance(await self._candidates(turn, empty_req(), any_price=True, in_area=False), inv)
+                lines.append(f"NOTHING CLOSE: we have no {inv.noun} of this kind ({describe_req(req, inv)}), not even with one requirement changed. "
+                             "Say so plainly in one line, then tell them what we DO have" + (f" ({kinds})" if kinds else "")
+                             + " and ask ONE question: would any of that work for them. Never offer to search, look around or check other areas.")
         if shown:
             lines.append("LAST OPTIONS SHOWN TO THE CUSTOMER, in order (\"the first one\" = 1):")
             for i, l in enumerate(shown, 1):
@@ -1043,6 +1194,26 @@ class ListingsCapability(Capability):
                     fits.append(f"[{add(evaluate(l, req, inv) if l.get('status') == 'available' else Match(l, 'none'))}] {guards.record_text(l['title'], 120)}")
             lines.append(f"WHICH ONE? They said \"the {guards.record_text(p.ref_words, 60)}\", which fits more than one option they were shown: "
                          + "; ".join(fits) + ". Ask which one they mean, by its title. Don't pick one for them.")
+        if lead == "present_now" and not has_criteria(req):
+            try:
+                everything = [l for l in await self._candidates(turn, empty_req(), any_price=True, in_area=False) if l["id"] not in set(mem.get("rejected") or [])]
+            except Exception:
+                everything = []
+            if everything:
+                lines.append(f"INVENTORY AT A GLANCE ({len(everything)} available): {recommend.inventory_at_a_glance(everything, inv)}.")
+                few = everything if len(everything) <= OVERVIEW_ALL else [m.listing for m in recommend.pick_varied([Match(l, 'exact') for l in everything], 5, inv)]
+                lines.append("ALL OF THEM:" if len(everything) <= OVERVIEW_ALL else "FIVE DIFFERENT ONES TO START WITH (never claim this is everything):")
+                for l in few:
+                    lines.append(f"  [{add(Match(l, 'exact'))}] {guards.record_text(l['title'], 160)} — " + ", ".join(x for x in (l.get("item_type"), f"for {l['category']}" if l.get("category") else None, recommend.area_of(l)) if x)
+                                 + f" — {price_text(l, inv.currency)}")
+        on_offer = {m.listing["id"] for m in (top if exact else closest)} if has_criteria(req) else set()
+        from hooze.capabilities.knowledge import ASKS_TO_SEE
+        if on_offer and on_offer <= set(mem.get("shown") or []) and lead != "present_now" and not p.reset and not ASKS_TO_SEE.search(turn.text or ""):
+            lines.append("ALREADY SHOWN: they saw every one of these options in your last message. Don't list them again. Answer what they just "
+                         "said, refer to an option in a few words if you need to (\"the Ajah duplex\"), then ONE question that would change what fits "
+                         "(budget, area or type). If nothing we have can work for them, say so plainly, pass their exact requirement to the team "
+                         "with note_for_team and tell them you have — never offer to search.")
+        lines += consult.directive(lead, mem, has_options=bool(exact or closest), nothing_fits=bool(has_criteria(req) and not exact))
         lines.append("RULES: Present EXACT matches as matches. A CLOSE one is never 'a match' or 'perfect': name exactly how it differs and ask if they'd "
                      "consider it. To show photos/details propose share_listing with its ref. When they change what they want, propose update_requirements. "
                      "When they turn one down, propose reject_listing. When you list options, write each title exactly as shown. Book a viewing only for an available record.")
@@ -1050,13 +1221,16 @@ class ListingsCapability(Capability):
         turn.scratch["listing_verdicts"] = verdicts
         turn.scratch["listing_focus"] = focus
         turn.scratch["listing_has_exact"] = bool(exact)
-        turn.scratch["listing_has_close"] = bool(close)
+        turn.scratch["listing_has_close"] = bool(close or closest)
         return "\n".join(lines)
 
     def tools(self) -> list[Tool]:
         inv_noun = self.config.get("noun") or "listing"
 
         async def share_listing(turn, args: _Share) -> ToolResult:
+            if guards.is_pure_greeting(turn.text):
+                # "Hello" days later got the last property pitched again (demo review, Dec 2026): a greeting asks for nothing
+                return ToolResult(ok=False, internal_error="not shared: the customer only said hello")
             ref = args.ref.strip().upper()
             l = (turn.scratch.get("listing_refs") or {}).get(ref)
             if not l:
@@ -1067,11 +1241,22 @@ class ListingsCapability(Capability):
                                                     f"Would you like me to show you the closest alternatives?")
             inv = self.inv
             st = turn.scratch.get("listing_state") or self._mem(turn)
+            from hooze.capabilities.knowledge import ASKS_TO_SEE
+            sent_at = dict(st["mem"].get("shared_at") or {})
+            last, now = sent_at.get(fresh["id"]), self.ctx.clock()
+            if last and not ASKS_TO_SEE.search(turn.text or "") and (now - datetime.fromisoformat(last)).total_seconds() < float(self.config.get("reshare_after_hours", 24)) * 3600:
+                # the same full card again, unasked, is a brochure, not a conversation; asked again ("can I see the pictures again?"), it is sent
+                return ToolResult(ok=False, internal_error=f"card for {fresh['id']} already shared recently")
             m = evaluate(fresh, st["req"], inv)
             await turn.out.text(card_text(fresh, inv, m), meta={"kind": "listing_card", "listing_id": fresh["id"]}, typing=False)
+            sent_at[fresh["id"]] = now.isoformat()
+            st["mem"]["shared_at"] = dict(sorted(sent_at.items(), key=lambda kv: kv[1])[-20:])
+            turn.scratch["listing_state"] = st
             sendable = [m for m in fresh.get("media") or [] if isinstance(m, dict) and m.get("url")]    # a website photo that couldn't be copied has no link
             for med in sendable[: int(self.config.get("max_media", 4))]:
                 await turn.out.media(med["url"], med.get("type", "image"))
+            if not [x for x in sendable if (x.get("type") or "image") in ("image", "video")] and PHOTO_WORDS.search(turn.text or ""):
+                turn.scratch.setdefault("shared_without_photos", []).append(fresh["title"])
             await turn.events.info("LISTING_SHARED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, ref_type="listing", ref_id=fresh["id"], level=m.level)
             turn.scratch.setdefault("listings_shared", []).append(fresh["id"])
             return ToolResult(data={"listing_id": fresh["id"], "title": fresh["title"], "level": m.level})
@@ -1139,6 +1324,15 @@ class ListingsCapability(Capability):
                 tag = f"feature:{c}"
                 req["must"] = sorted(set(req.get("must") or []) | {tag}) if must else [x for x in req.get("must") or [] if x != tag]
                 changed.append(c)
+            who = _norm(args.who_for or "")
+            if who:
+                w = "client" if re.search(r"client|someone|behalf|agent|broker|customer|boss|other", who) else "self" if re.search(r"self|me|my|own|personal|them", who) else None
+                if w:
+                    st["mem"]["who"] = w; changed.append(f"who_for={w}")
+                else:
+                    rejected.append("who_for")
+            if (args.purpose or "").strip():
+                st["mem"]["purpose"] = " ".join(args.purpose.split())[:160]; changed.append("purpose")
             await self._sync_to_slots(turn, req, st["mem"])
             return ToolResult(data={"changed": changed, "rejected": rejected, "now": describe_req(req, inv)})
 
@@ -1146,23 +1340,93 @@ class ListingsCapability(Capability):
             Tool("share_listing", f"send the full card + photos of ONE {inv_noun} from the {inv_noun.upper()} SEARCH block (by its ref, e.g. L2) when the customer "
                  "asks to see it, asks for its photos/details/link, or agrees to see it", _Share, share_listing, self.name),
             Tool("update_requirements", f"record a change to what the customer wants in a {inv_noun} that the CUSTOMER WANTS line doesn't show yet "
-                 "(category, item_types, locations, max_budget, attributes like {\"bedrooms\": 3}, must_have_features, nice_to_have_features, clear=[...])",
+                 "(category, item_types, locations, max_budget, attributes like {\"bedrooms\": 3}, must_have_features, nice_to_have_features, clear=[...]), "
+                 "who_for (\"self\" or \"client\") once they say who it's for, purpose (why they need it, a few words) once they tell you",
                  _Req, update_requirements, self.name),
             Tool("reject_listing", f"the customer said no to one {inv_noun} (by ref): it won't be offered again", _Ref, reject_listing, self.name),
         ]
 
-    def check_reply(self, turn, reply: str, results: list) -> Optional[str]:
-        """A CLOSE alternative must never be called a match. If the model does it with no exact match on the table, drop that sentence."""
-        if turn.scratch.get("listing_has_exact") or not turn.scratch.get("listing_has_close"):
+    def takeover_text(self, turn, lead_in: bool = True) -> Optional[str]:
+        """A reply written by CODE from this turn's search: the best options (or, when nothing fits, the closest) by title, price and what is
+        different. Used when a guard had to remove everything the model wrote (a hand-off promise, narration), so the customer still gets
+        the walk-through instead of an apology or silence. None when the search had nothing to offer."""
+        refs, verdicts = turn.scratch.get("listing_refs") or {}, turn.scratch.get("listing_verdicts") or {}
+        inv = self.inv
+        exact = [(r, m) for r, m in verdicts.items() if m.level == "exact"]
+        picks = (exact or [(r, m) for r, m in verdicts.items() if m.level == "close"])[:3]
+        if not picks:
             return None
-        pats = [r"\b(perfect|exact|ideal|great)\s+(match|fit)\b", r"\bexactly what you('| a)re\b", r"\b(meets|ticks|checks) (all|every)\b",
-                r"\ball (of )?your (requirements|criteria|boxes)\b"]
-        if any(re.search(p, reply, re.I) for p in pats):
-            cleaned = guards.strip_sentences(reply, pats)
-            return cleaned if guards.has_words(cleaned) else "I don't have an exact match for everything you asked for, but I have close options — want me to show you how they differ?"
-        return None
+        rows = []
+        for _, m in picks:
+            l = m.listing
+            diff = f" — {m.diffs[0]}" if m.level == "close" and m.diffs else ""
+            rows.append(f"• *{l['title']}*, {price_text(l, inv.currency)}{diff}")
+        head = ("Here's what we have that fits:" if exact else "We don't have exactly that right now, but let me walk you through the closest we have:") \
+            if lead_in else ("Here's what fits:" if exact else "The closest we have:")
+        return head + "\n" + "\n".join(rows) + "\nWhich of these would you like a closer look at?"
+
+    def check_reply(self, turn, reply: str, results: list) -> Optional[str]:
+        """Three things the customer must never read. A CLOSE alternative called a match. Narration of a search the assistant isn't doing
+        ("I can look for...", "let me explore nearby areas", "I'll forward your request to source options": demo review, Dec 2026; it had the
+        whole list in front of it). Internal words ("public listings"). What is removed is replaced by the real options when nothing else is left."""
+        out, changed = reply, False
+        if not turn.scratch.get("listing_has_exact") and turn.scratch.get("listing_has_close"):
+            pats = [r"\b(perfect|exact|ideal|great)\s+(match|fit)\b", r"\bexactly what you('| a)re\b", r"\b(meets|ticks|checks) (all|every)\b",
+                    r"\ball (of )?your (requirements|criteria|boxes)\b"]
+            # "We don't have an exact match for..." says the opposite and is the line the customer most needs (live check, Dec 11)
+            claims = [x for x in guards._sentences(out) if any(re.search(p, x, re.I) for p in pats) and not NEGATED.search(x)]
+            if claims:
+                cleaned = guards.without(out, claims)
+                out = cleaned if guards.has_words(cleaned) else "I don't have an exact match for everything you asked for, but I have close options — want me to show you how they differ?"
+                changed = True
+        if any(re.search(p, out, re.I) for p in NARRATION):
+            cleaned = guards.strip_sentences(out, NARRATION)
+            holding = turn.scratch.get("lead_mode") in ("ask_who", "consult")
+            titles = [_norm(l["title"]) for l in (turn.scratch.get("listing_refs") or {}).values()]
+            names_one = any(t and t in _norm(cleaned) for t in titles)
+            walk = None if holding or names_one else self.takeover_text(turn, lead_in=not guards.has_words(cleaned))
+            out = (f"{cleaned}\n\n{walk}" if guards.has_words(cleaned) else walk) if walk else cleaned
+            if not guards.has_words(out):
+                out = "Tell me a little more about what matters most to you, and I'll show you the best options we have."
+            changed = True
+            turn.scratch["narration_removed"] = True
+        if turn.scratch.get("listings_shared") and any(re.search(p, out, re.I) for p in SEND_TALK):
+            out, changed = guards.strip_sentences(out, SEND_TALK), True
+        if any(re.search(p, out, re.I) for p in RECORD_TALK):
+            kept = guards.strip_sentences(out, RECORD_TALK)
+            out, changed = (f"{kept} I'll confirm that with the team." if guards.has_words(kept) else "I'll confirm that with the team for you."), True
+        no_photos = turn.scratch.get("shared_without_photos") or []
+        if no_photos and not re.search(r"\b(no|don'?t have( any)?|haven'?t got|without)\s+(\w+\s+)?(photos?|pictures?|pics|images|videos?)\b", out, re.I):
+            line = f"We don't have photos of *{no_photos[0]}* on file yet, so I've asked the team to send some. Everything else we have on it is above."
+            last = (guards._sentences(out) or [""])[-1]
+            if last.endswith("?") and out.rstrip().endswith(last):        # the reply's closing question stays last
+                out = f"{out.rstrip()[: -len(last)].rstrip()}\n\n{line}\n\n{last}".strip()
+            else:
+                out = f"{out}\n\n{line}" if guards.has_words(out) else line
+            changed = True
+        from hooze.runtime.prompt import returning_hello
+        if returning_hello(turn):
+            st = turn.scratch.get("listing_state") or {}
+            want = want_phrase(st.get("req") or {}, self.inv)
+            titles = [_norm(l["title"]) for l in (turn.scratch.get("listing_refs") or {}).values() if l.get("title")]
+            if want or any(t and t in _norm(out) for t in titles) or "?" not in out:
+                # "Hello" days later: welcome them back and pick up where they left off, written by code: the model pitched properties
+                # on every such hello in the demo chats and in both live checks, whatever the prompt said
+                from hooze.runtime.prompt import clean_name
+                name = (clean_name((turn.contact or {}).get("display_name")) or "").split(" ")[0]
+                out = (f"Welcome back{', ' + name if name and name.lower() != 'unknown' else ''}! "
+                       + (f"Are you still looking for {want}, or has anything changed?" if want else "What can I help you with today?"))
+                changed = True
+        cleaned = INTERNAL_WORDS.sub(lambda m: m.group(2), out)
+        if cleaned != out:
+            out, changed = cleaned, True
+        return out if changed else None
 
     async def after_turn(self, turn) -> None:
+        handoff = (turn.capabilities or {}).get("handoff")
+        for title in turn.scratch.get("shared_without_photos") or []:
+            if handoff and hasattr(handoff, "note_for_team"):
+                await handoff.note_for_team(turn, f"Customer asked for photos of \"{title}\"; there are none on file. Please send some to them.")
         st = turn.scratch.get("listing_state")
         if not st:
             return
@@ -1181,9 +1445,13 @@ class ListingsCapability(Capability):
                 mem["focus"] = order[0]
             elif mem.get("focus") not in order:
                 mem["focus"] = None
+        new_mem = consult.after_reply(mem, reply=turn.scratch.get("reply_text") or "", showed=bool(order), m=turn.scratch.get("lead_mode"))
+        mem.clear(); mem.update(new_mem)
         attrs = dict(turn.contact.get("attributes") or {})
         if attrs.get("listing_req") == req and attrs.get("listing_mem") == mem:
             return
+        if "listing_req" not in attrs and req == empty_req() and mem == {"shown": [], "focus": None, "rejected": [], "snap": {}}:
+            return                                                   # nothing learnt yet: nothing about the customer is written
         attrs["listing_req"], attrs["listing_mem"] = req, mem
         turn.contact["attributes"] = attrs
         try:

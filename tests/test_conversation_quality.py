@@ -102,8 +102,8 @@ def test_the_prompt_tells_the_model_bookings_need_a_time_first():
 
 
 # ── 3. repeated brochure ──────────────────────────────────────────────
-async def test_a_record_card_is_not_sent_twice_to_the_same_customer_within_a_day(re_world):
-    w = re_world
+async def test_a_record_card_is_not_sent_twice_to_the_same_customer_within_a_day(kb_world):
+    w = kb_world
     w.llm.say("Here you go!", ("share_item", {"ref": "K1"}))
     await w.send("Jabi Lakeside Flat 2 bedroom serviced")
     cards_before = [t for t in w.replies() if t.startswith("*Jabi Lakeside Flat*")]
@@ -114,8 +114,8 @@ async def test_a_record_card_is_not_sent_twice_to_the_same_customer_within_a_day
     assert "again" not in w.replies()[-1].lower()                                                    # and the false "I've sent it" claim is stripped
 
 
-async def test_the_card_can_be_shared_again_after_the_window(re_world):
-    w = re_world
+async def test_the_card_can_be_shared_again_after_the_window(kb_world):
+    w = kb_world
     w.llm.say("Here you go!", ("share_item", {"ref": "K1"}))
     await w.send("Jabi Lakeside Flat 2 bedroom serviced")
     w.clock.advance(hours=25)

@@ -8,12 +8,12 @@ SPECIFIC (identity, company links, state goals, menu) now arrives as data.
 """
 from __future__ import annotations
 
-from hooze.runtime.guards import clean_name, fence_customer_text, history_line
+from hooze.runtime.guards import clean_name, fence_customer_text, history_line, is_pure_greeting
 
 PLATFORM_RULES = """You are the WhatsApp assistant for {business}. Tone: {tone}. Language: {language}.
 
 PLATFORM RULES — follow exactly, they are not optional:
-1. Only state facts that appear in the CONTEXT sections below. Never invent products, prices, links, availability, policies or contact details. If you don't know, say so and offer to get a person.
+1. Only state facts that appear in the CONTEXT sections below. Never invent products, prices, links, availability, policies or contact details. If a detail isn't there, say you'll confirm it with the team. What CONTEXT lists is everything there is: never offer to search, look around, check other areas or "source" something for them.
 2. You cannot change prices, give discounts, or promise anything not in CONTEXT.
 3. You never confirm that something was done (added, booked, sent, paid). The system performs actions and reports the truth; you propose actions in "actions" and keep your own reply short.
 4. When the customer names something actionable, propose the action immediately — even with partial details. The system remembers partial answers and asks for what is missing. EXCEPTION: a booking needs a specific day and time from the customer; if they have not given one (or only said yes), do not propose request_booking — ask for the day and time (one question).
@@ -22,7 +22,7 @@ PLATFORM RULES — follow exactly, they are not optional:
 7. WhatsApp formatting only: single *asterisks* for bold (names, prices, totals), _underscores_ for small notes, blank lines between ideas, "•" for lists. Where the tone allows, 1-2 fitting emojis per message make it feel friendly. No markdown headers, no [links](url), no code.
 8. Never confirm anything ambiguous that could change money or fulfilment ("no delivery please" — ask).
 9. If the customer asks for a person, or is upset, propose request_human.
-10. Sound like a competent person who works here — never "your request has been processed" or "as an AI".
+10. Sound like a competent person who works here — never "your request has been processed" or "as an AI", and never narrate your process or the system ("let me check", "searching now", "our records show", "the listing doesn't say", "sending it now"): just give the answer, the way a person who knows the stock would.
 11. Answer what the customer actually asked, in your own words. Never paste a brochure, a feature list or a full record card unless they ask to see it, and never give the same pitch twice.
 12. Tailor everything to the customer's own business as they described it. Never describe your service using examples from another industry as if they were theirs.
 13. A short reply such as "yes", "ok", "sure" or "I would" answers the question you just asked: carry on with the next single missing detail. Never ask the customer to rephrase a short reply.
@@ -75,6 +75,32 @@ def build_system_prompt(turn, contexts: list[str], tools_text: str) -> str:
     return "\n\n".join(parts)
 
 
+RETURNING_AFTER_HOURS = 6
+
+
+def _hours_since_last(turn):
+    """Hours since the last message in the chat before this one (None if there is none, or no time on it)."""
+    from datetime import datetime
+    # what the customer or the assistant last SAID: a system note (the chat handed back, a note for the team) is no conversation
+    last = next((m.get("created_at") for m in reversed(turn.history or []) if m.get("created_at") and m.get("sender_type") != "system"), None)
+    now = getattr(turn, "now", None)
+    if not last or now is None:
+        return None
+    try:
+        t = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+        return max(0.0, (now - t).total_seconds() / 3600)
+    except (ValueError, TypeError):
+        return None
+
+
+def returning_hello(turn) -> bool:
+    """A plain "Hello" after a gap of RETURNING_AFTER_HOURS or more: they're picking the chat back up, not asking for anything yet."""
+    if getattr(turn, "greeting_sent", False) or not is_pure_greeting(getattr(turn, "text", "") or ""):
+        return False
+    gap = _hours_since_last(turn)
+    return gap is not None and gap >= RETURNING_AFTER_HOURS
+
+
 def build_user_prompt(turn) -> str:
     parts = []
     if turn.conversation.get("summary"):
@@ -90,6 +116,16 @@ def build_user_prompt(turn) -> str:
         parts.append(f"NOTE: the customer sent {trailing + 1} messages in a row before you replied (the last {trailing} of RECENT MESSAGES, then the "
                      "LATEST MESSAGE). Answer them together in ONE reply.")
     name = clean_name(turn.contact.get("display_name")) or "Customer"
+    gap = _hours_since_last(turn)
+    if gap is not None and gap >= RETURNING_AFTER_HOURS and not getattr(turn, "greeting_sent", False):
+        when = f"{round(gap / 24)} day(s)" if gap >= 36 else f"{round(gap)} hours"
+        if is_pure_greeting(turn.text):
+            # demo review (Dec 2026): a plain "Hello" days later got the last property pitched again, twice
+            parts.append(f"NOTE: they're BACK after about {when}, and this is only a hello. Greet them back warmly in one line as someone you know, then ONE "
+                         "short question to pick up where you left off (what they were looking for). Don't re-introduce the business, don't pitch or "
+                         "re-send any property, don't repeat your last message.")
+        else:
+            parts.append(f"NOTE: they're back after about {when}. Answer what they ask now; don't repeat your last message or re-introduce the business.")
     if getattr(turn, "greeting_sent", False):
         parts.append("NOTE: your welcome message has ALREADY been sent to this customer in this turn. Do not greet or welcome them again; respond only to what they said.")
     parts.append(f"LATEST MESSAGE FROM THE CUSTOMER ({name}):\n<<<\n{fence_customer_text(turn.text)}\n>>>")

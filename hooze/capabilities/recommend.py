@@ -35,7 +35,8 @@ import math
 from collections import Counter
 from typing import Callable, Iterable, Optional
 
-from hooze.capabilities.listings import Inv, Match, _has_word, _loc_text, _norm, _num, _title_places, evaluate, listing_types, req_groups, types_phrase
+from hooze.capabilities.listings import (Inv, Match, _has_word, _loc_text, _norm, _num, _title_places, _truthy, evaluate, listing_types, quality,
+                                        req_groups, types_phrase)
 from hooze.payments.base import fmt_money
 
 MAX_LINES = 9                  # relaxations + area bands: enough for a full picture, small enough for a WhatsApp-length answer
@@ -194,6 +195,13 @@ def _place(locs: list[str]) -> str:
     return " or ".join(x.title() for x in locs)
 
 
+def over_budget(price: int, mx: int) -> str:
+    """How far above the budget, the way a person says it: "about 40% above", but "about 34 times" once it is triple or more (the live
+    check, Dec 2026, read "about 29900% above the ₦4m budget")."""
+    r = price / mx
+    return f"about {max(round((r - 1) * 100), 1)}% above" if r < 3 else f"about {round(r)} times"
+
+
 def _what(req: dict, inv: Inv) -> str:
     return types_phrase(req_groups(req)) if req.get("item_types") else inv.noun
 
@@ -213,7 +221,7 @@ def relaxations(pool: list[dict], req: dict, inv: Inv, *, partial: bool = False)
             low = min(l["price_minor"] for l in ls)
             stretch = low / mx - 1
             out.append((0.5 + stretch, f"{what}{where} at a higher budget: {len(ls)} available, {_price_range([l['price_minor'] for l in ls], cur, _period(ls))}"
-                                       f" (the lowest is about {round(stretch * 100)}% above their budget)"))
+                                       f" (the lowest is {over_budget(low, mx)} their budget)"))
     # 2. the same thing within budget, elsewhere (nearby areas first)
     if locs:
         ls = [m.listing for m in _fits(pool, _without(req, "location"), inv) if not in_areas(m.listing, locs)]
@@ -311,6 +319,150 @@ def _by_market(ls: list[dict]) -> list[tuple[str, list[dict]]]:
     return out
 
 
+# ── the closest REAL options when nothing fits ─────────────────────────────
+CLOSEST_SHOWN = 3
+
+
+def distance(l: dict, req: dict, inv: Inv) -> Optional[tuple[float, list[str]]]:
+    """How far one record is from what they asked for, and what is different, in the customer's terms. None when it is no alternative at
+    all: another category (a renter is never offered a sale), another family (a plot is no stand-in for a house), a type they ruled out.
+    Everything else is a matter of degree: being over budget weighs most, then the area, then the kind and the size."""
+    if l.get("status", "available") != "available":
+        return None
+    cat = req.get("category")
+    if cat and l.get("category") and l["category"] != cat:
+        return None
+    have_l = listing_types(l, inv)
+    have = set(have_l)
+    if have and any(set(e) <= have for e in req_groups(req, "excluded_types", "excluded_groups")):
+        return None
+    d, diffs, cur = 0.0, [], inv.currency
+    if cat and not l.get("category"):
+        d += 0.3; diffs.append(f"its listing doesn't say whether it's for {cat}")
+    want = req_groups(req)
+    if want and not any(set(g) <= have for g in want):
+        wf = {inv.family_of[t] for g in want for t in g if t in inv.family_of}
+        hf = {inv.family_of[t] for t in have if t in inv.family_of}
+        if wf and hf and not (wf & hf):
+            return None
+        d += 0.6
+        diffs.append(f"a {' '.join(have_l)}, not a {types_phrase(want)}" if have else f"its listing doesn't say whether it's a {types_phrase(want)}")
+    mx, price = req.get("max_price_minor"), l.get("price_minor")
+    if mx:
+        if price is None:
+            d += 0.8; diffs.append("price on request")
+        elif price > mx:
+            over = price / mx - 1
+            d += 2.0 * min(over, 5.0) + math.log1p(max(0.0, over - 5.0))      # past the cap, the cheaper one is still nearer
+            diffs.append(f"{short_money(price, cur)}{PER.get(l.get('price_period') or '', '')}, {over_budget(price, mx)} the {short_money(mx, cur)} budget")
+        else:
+            d += 0.3 * (1 - price / mx)                     # within budget: the one that uses it best first
+    locs = req.get("locations") or []
+    if locs and not in_areas(l, locs):
+        lt = _loc_text(l)
+        near = next((x for x in locs for n in inv.nearby.get(x, []) if _has_word(lt, n)), None)
+        d += 0.5 if near else 1.2
+        diffs.append(f"in {area_of(l)}, next to {near.title()}" if near else f"in {area_of(l) or 'another area'}, not {_place(locs)}")
+    attrs = l.get("attributes") or {}
+    for name, cond in (req.get("attrs") or {}).items():
+        a = inv.attr(name) or {"name": name, "type": "text"}
+        label = (a.get("label") or name).lower()
+        if a.get("type") == "number":
+            want_n, got = float(cond["value"]), _num(attrs.get(name))
+            if got is None:
+                d += 0.3; diffs.append(f"{label} not on file"); continue
+            short = (want_n - got) if a.get("match", "exact") == "min" else (got - want_n) if a.get("match") == "max" else abs(got - want_n)
+            if short > 0:
+                d += 0.5 * short; diffs.append(f"{got:g} {label}, not {want_n:g}")
+        elif cond.get("value") in (True, None) and not _truthy(attrs.get(name)):
+            d += 0.3; diffs.append(f"no {label} on file")
+    lf = {_norm(f) for f in (l.get("features") or [])}
+    for f in req.get("features") or []:
+        if f"feature:{f}" in (req.get("must") or []) and not (f in lf or any(_norm(w) in lf for w in inv.features.get(f, []))):
+            d += 0.4; diffs.append(f"no {f} on file")
+    return d, diffs
+
+
+def closest_options(pool: Iterable[dict], req: dict, inv: Inv, *, rejected: Optional[set] = None, k: int = CLOSEST_SHOWN,
+                    known: Optional[list[Match]] = None) -> list[Match]:
+    """The few REAL records nearest to what they asked for, nearest first, each with what is different. This is what a good agent does when
+    they don't have the thing: "we don't have that, but let me walk you through the closest we have", naming real options, instead of a
+    vague picture or an offer to "check surrounding areas" (demo review, Dec 2026). Never two near-copies (same type, area and price)."""
+    rated = {m.listing.get("id"): m for m in known or []}       # the matcher's own wording for options it already rated close
+    seen, scored = set(), []
+    for l in [*(m.listing for m in known or []), *pool]:
+        if l.get("id") in seen or l.get("id") in (rejected or set()):
+            continue
+        seen.add(l.get("id"))
+        r = distance(l, req, inv)
+        if r is not None:
+            scored.append((r[0], r[1], l))
+    scored.sort(key=lambda x: (x[0], -quality(x[2])))
+    out: list[Match] = []
+    for d, diffs, l in scored:
+        if len(out) >= k:
+            break
+        if any(_similar(l, m.listing, inv) >= 1.0 for m in out):
+            continue
+        prior = rated.get(l.get("id"))
+        out.append(Match(l, "close", diffs=list(prior.diffs) if prior and prior.diffs else diffs, score=-d,
+                         has_nice=list(prior.has_nice) if prior else [], missing_nice=list(prior.missing_nice) if prior else []))
+    return out
+
+
+def lowest_price_line(pool: Iterable[dict], req: dict, inv: Inv) -> Optional[str]:
+    """When the budget is below everything of the kind they want: the honest floor, so they hear the real number instead of a vague "a bit
+    more". Only records that are otherwise an alternative (same category and family) count."""
+    mx = req.get("max_price_minor")
+    if not mx:
+        return None
+    ok = [l for l in pool if l.get("price_minor") is not None and distance(l, {**req, "max_price_minor": None}, inv) is not None]
+    if not ok:
+        return None
+    low = min(ok, key=lambda l: l["price_minor"])
+    if low["price_minor"] <= mx:
+        return None
+    want = req_groups(req)
+    typed = [l for l in ok if not want or any(set(g) <= set(listing_types(l, inv)) for g in want)]
+    cat = {"rent": " for rent", "sale": " for sale", "shortlet": " as a shortlet"}.get(req.get("category") or "", "")
+    anywhere = " (in any area: another area won't be cheaper)" if req.get("locations") else ""
+    tail = " Say that number plainly; never imply something cheaper exists or offer to look elsewhere."
+    if typed:
+        t = min(typed, key=lambda l: l["price_minor"])
+        line = (f"BUDGET BELOW EVERYTHING: the lowest-priced {_what(req, inv)}{cat} we have{anywhere} is {short_money(t['price_minor'], inv.currency)}"
+                f"{PER.get(t.get('price_period') or '', '')} ({t.get('title')}).")
+        if low is not t:
+            line += (f" The lowest-priced {inv.noun}{cat} of any kind is {short_money(low['price_minor'], inv.currency)}"
+                     f"{PER.get(low.get('price_period') or '', '')} ({low.get('title')}).")
+        return line + tail
+    return (f"BUDGET BELOW EVERYTHING: we have no {_what(req, inv)}{cat} at all. The lowest-priced {inv.noun}{cat} we have{anywhere} is "
+            f"{short_money(low['price_minor'], inv.currency)}{PER.get(low.get('price_period') or '', '')} ({low.get('title')}, a "
+            f"{' '.join(listing_types(low, inv)) or inv.noun})." + tail)
+
+
+def inventory_at_a_glance(pool: Iterable[dict], inv: Inv) -> str:
+    """What the agency has, by category and kind, in one short phrase: "for sale: duplex (3), flat (1); for rent: flat (2)"."""
+    by_cat: dict[str, Counter] = {}
+    for l in pool:
+        if l.get("status", "available") != "available":
+            continue
+        kind = " ".join(listing_types(l, inv)) or inv.noun
+        by_cat.setdefault(l.get("category") or "", Counter())[kind] += 1
+    parts = []
+    for cat, c in sorted(by_cat.items(), key=lambda x: -sum(x[1].values())):
+        label = {"rent": "for rent", "sale": "for sale", "shortlet": "shortlet"}.get(cat, f"for {cat}" if cat else "")
+        parts.append((f"{label}: " if label else "") + _counted(c, TOP_TYPES))
+    return "; ".join(parts)
+
+
+TAKEOVER = ("HOW TO ANSWER — take charge, like an experienced agent: 1) one short, plain line that we don't have exactly that (never a long apology). "
+            "2) Lead straight into the closest real options: \"let me walk you through the closest we have\" and name two or three of the CLOSEST WE HAVE "
+            "above by title, each with its price and the one thing that's different. Use the general picture only to add context. "
+            "3) End with ONE question: which one is worth a closer look, or which way they'd bend (budget, area or size). "
+            "NEVER offer to search, look around, check other or surrounding areas, find something \"near you\", keep an eye out, or forward the "
+            "request: these records ARE everything we have, and you have just looked. Don't promise to check anything.")
+
+
 def no_match_block(pool: list[dict], req: dict, inv: Inv, *, rejected: Optional[set] = None, describe: Callable[[dict, Inv], str],
                    partial: bool = False) -> list[str]:
     """The lines the assistant gets when nothing (or nothing exact) fits: what IS there, as a general picture."""
@@ -327,14 +479,9 @@ def no_match_block(pool: list[dict], req: dict, inv: Inv, *, rejected: Optional[
     lines = [f"• {t}" for _, t in rel][: MAX_LINES - min(len(area), 4)] + [f"• {a}" if not a.startswith("   ") else a for a in area]
     lines = lines[:MAX_LINES + 3]
     if not lines:
-        return [f"NOTHING CLOSE: no available {inv.noun} comes near \"{describe(req, inv)}\", even with one requirement dropped. Say so plainly, "
-                "and ask what they could change (area, budget or type), or offer to have the team look out for one."]
-    return ["WHAT IS AVAILABLE INSTEAD — computed from the live records. It is a GENERAL PICTURE: never name a listing, title or ref from it, "
-            "and quote only these numbers:", *lines,
-            "HOW TO ANSWER: say plainly that you don't have exactly what they asked for. Then, in 2–4 short conversational lines, give the closest "
-            "picture above (start with the smallest change; use ranges and 'some have a pool', not a list of properties). Call an area nearby only "
-            "if it is marked (nearby) above. Finish with ONE question: which "
-            "direction suits them. When they choose, propose update_requirements so the real options follow; show specific ones only then."]
+        return []
+    return ["THE GENERAL PICTURE — computed from the live records, for context: quote only these numbers, and call an area nearby only if it is "
+            "marked (nearby) here:", *lines]
 
 
 # ── variety when many fit ──────────────────────────────────────────────────

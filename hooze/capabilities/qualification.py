@@ -49,11 +49,30 @@ ANY_ANSWERS = {"any", "anything", "either", "either one", "any one", "anyone", "
                "not fussy", "open", "flexible", "whatever", "any area", "anywhere", "any location", "not sure yet", "no idea"}
 
 
+_ANY_IN = re.compile(r"\b(any(one| one|thing| area| location| of them)?|either( one)?|no preference|(does ?n'?t|does not) matter|not fussy|"
+                     r"(i'?m |i am )?open( to (any|anything|all|both|either))?|flexible|whatever|anywhere|not sure yet|no idea)\b", re.I)
+
+
+def means_any(raw: str) -> bool:
+    """"Any", and short answers that only say it in other words: "Any one. Im open to any", "anywhere is fine", "either is ok sir".
+    The demo review (Dec 2026) found "Any one. Im open to any" rejected, so the same question came back."""
+    t = re.sub(r"[^\w\s']", " ", raw or "").strip().lower()
+    if t in ANY_ANSWERS:
+        return True
+    words = t.split()
+    if not words or len(words) > 8 or not _ANY_IN.search(t) or re.search(r"\d", t):
+        return False
+    filler = {"is", "are", "fine", "ok", "okay", "good", "sir", "ma", "please", "pls", "i", "im", "i'm", "am", "to", "all", "really", "just", "it", "that",
+              "works", "will", "do", "one", "of", "them", "any", "anything", "anyone", "either", "open", "flexible", "whatever", "anywhere", "no", "preference",
+              "doesnt", "doesn't", "does", "not", "matter", "fussy", "sure", "yet", "idea", "area", "location", "both", "for", "me", "with", "honestly"}
+    return all(w in filler for w in words)
+
+
 def coerce_slot(spec: dict, raw: Any) -> tuple[bool, Any]:
     t = spec.get("type", "text")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return False, None
-    if isinstance(raw, str) and re.sub(r"[^\w\s']", "", raw).strip().lower() in ANY_ANSWERS:
+    if isinstance(raw, str) and means_any(raw):
         # "Any" / "either" IS an answer. Rejecting it left the slot empty, so the assistant asked the same question again (audit HZ-012).
         return True, "any"
     if t == "money":
@@ -125,8 +144,21 @@ class QualificationCapability(Capability):
         known, missing = self._known(turn.contact), self.missing(turn.contact)
         lines = ["KNOWN ABOUT THE CUSTOMER (never re-ask):"]
         lines += [f"- {k}: {v}" for k, v in known.items()] or ["- (nothing yet)"]
-        if missing:
-            lines.append("STILL NEEDED (ask naturally, one at a time, only if it helps; infer instead of interrogating when the customer already implied it):")
+        lead = turn.scratch.get("lead_mode")          # set by the property search (capabilities/consult.py), which runs first
+        why = turn.scratch.get("lead_purpose")
+        if why:
+            # they already said why they need it ("my family is relocating from Lagos"): a purpose-type question is answered, not to be asked
+            told = [s for s in missing if re.search(r"purpose|reason|intent|use|why|goal", f"{s['name']} {s.get('label', '')}", re.I)]
+            if told:
+                lines.append(f"THEY ALREADY SAID WHY: \"{why}\" — record {', '.join(s['name'] for s in told)} from it with record_slots if it fits; don't ask.")
+                missing = [s for s in missing if s not in told]
+        if missing and lead in ("ask_who", "consult", "present_now", "broker"):
+            # the search block decides this turn's question (or that there is none): a list of things to ask would pull the other way
+            lines.append("NOT ASKED YET (don't ask any of these now; this turn's question, if any, is set under HOW TO LEAD THIS TURN): "
+                         + ", ".join(s.get("label", s["name"]) for s in missing))
+        elif missing:
+            lines.append("STILL NEEDED (ask naturally, one at a time, only if it helps; infer instead of interrogating when the customer already implied it"
+                         + ("; never before they've seen options that fit, if any do" if lead else "") + "):")
             lines += [f"- {s['name']}: {s.get('label', s['name'])}" + (f" ({s['ask']})" if s.get("ask") else "") for s in missing]
         else:
             lines.append("All required information is collected — move the conversation forward; do not ask more qualifying questions.")
@@ -145,7 +177,9 @@ class QualificationCapability(Capability):
         prog = attrs.get("qual_progress") or {}
         if not prog:                                   # first look (new chat, or a contact from before this tracking): a fresh allowance
             prog = {"known": known_n, "at": max(count - 1, 0)}
-        elif known_n > prog.get("known", 0):           # the customer just told us something new
+        elif known_n > prog.get("known", 0) or turn.scratch.get("listings_shared") or turn.scratch.get("listing_focus"):
+            # the customer told us something new, or is looking at / asking about options: that is progress, not a stalled lead
+            # (a customer browsing properties without answering every configured question used to be handed to a person)
             prog = {"known": known_n, "at": count}
         if prog != attrs.get("qual_progress"):
             attrs["qual_progress"] = prog

@@ -101,6 +101,7 @@ class InventoryAttribute(BaseModel):
     match: Literal["min", "max", "exact"] = "exact"         # number: "min" = the listing must have AT LEAST what they ask
     tolerance: float = 0                                    # number: how far off still counts as a CLOSE alternative
     public: bool = True                                     # shown to customers; False = staff-only, never on a card or in the prompt
+    keys: list[str] = Field(default_factory=list)           # detail names that carry it in configured offerings ("plot size", "title documents")
 
 class Inventory(BaseModel):
     """Where the things the business offers live, and how customers describe them.
@@ -117,6 +118,9 @@ class Inventory(BaseModel):
     # as a close alternative (a house is not "close" to a plot of land); other types in the same family can be. Empty = no families.
     type_families: dict[str, list[str]] = Field(default_factory=dict)
     price_tolerance: float = 0.15                           # up to 15% over budget is offered as a CLOSE alternative, never as a match
+    # source="config" only: search the offerings with the same structured matching as live listings (rent/sale, area, budget, size as hard
+    # filters; honest close options). None = automatic: on when most offerings are the kind of thing a preset describes (properties).
+    match_offerings: Optional[bool] = None
 
 class BusinessConfig(BaseModel):
     identity: Identity = Field(default_factory=Identity)

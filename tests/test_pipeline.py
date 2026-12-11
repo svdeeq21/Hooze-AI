@@ -281,7 +281,7 @@ async def test_qualification_context_lists_known_and_missing_and_forbids_reaskin
     w = re_world
     w.llm.say("ok", ("record_slots", {"slots": {"budget": "80m"}}))
     await w.send("budget is 80m")
-    await w.send("what do you have?")
+    await w.send("I'm still thinking about the area")        # ("what do you have?" now means: show them, ask nothing first)
     prompt_system = w.llm.calls[-1]["system"]
     assert "budget: 80000000" in prompt_system and "STILL NEEDED" in prompt_system and "never re-ask" in prompt_system
 

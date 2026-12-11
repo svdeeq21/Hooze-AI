@@ -103,12 +103,19 @@ def strip_internal(text: str) -> str:
 
 
 def render_card(item: dict, fields: list[dict]) -> str:
-    data = {"title": item.get("title", ""), **(item.get("data") or {})}
+    own = item.get("data") or {}
+    data = {**own, "title": item.get("title", "")}
     lines = []
+    header_done = False
     for f in fields:
         if is_internal_key(f.get("field", "")):
             continue
-        v = data.get(f["field"])
+        if f["field"] == "title" and header_done:
+            # a detail NAMED "title" (a land title: "Governor's Consent") is not the record's name; it used to replace the card's heading
+            v = own.get("title")
+        else:
+            v = data.get(f["field"])
+        header_done = header_done or f["field"] == "title"
         if v not in (None, "", []):
             lines.append(f.get("fmt", "{v}").format(v=", ".join(map(str, v)) if isinstance(v, list) else v))
     if len(lines) <= 1 and (item.get("content") or "").strip():
@@ -118,7 +125,8 @@ def render_card(item: dict, fields: list[dict]) -> str:
     return "\n".join(lines) or item.get("title", "")
 
 
-ASKS_TO_SEE = re.compile(r"\b(photos?|pictures?|pics?|images?|videos?|brochures?|documents?|pdf|details?|see it|show me|send (it|them|me))\b", re.I)
+ASKS_TO_SEE = re.compile(r"\b(photos?|pictures?|pics?|images?|videos?|brochures?|documents?|pdf|details?|see it|show me|send (it|them|me)|"
+                        r"see (the )?(inside|interior|rooms?|kitchen|compound|more)|inside (it|the \w+)|what (it|the \w+) looks? like|look inside)\b", re.I)
 
 
 def search_text(turn) -> str:
@@ -139,6 +147,22 @@ def search_text(turn) -> str:
         parts.append(last_bot[:400])
     parts += [m["content"] for m in hist if m.get("sender_type") == "contact" and m.get("content")][-2:]
     return "\n".join(p for p in parts if p)[:1500]
+
+
+def record_body(it: dict) -> str:
+    """The record's text for the prompt, PRICE FIRST. Offerings were compiled with the price last, and the prompt keeps 600 characters of each
+    record: in every live property record the price fell past the cut, so the assistant said "it doesn't list a price" (demo review, Dec 2026)."""
+    body = strip_internal(it.get("content") or "")
+    price = (it.get("data") or {}).get("price")
+    if price and it.get("kind") != "faq":
+        body = re.sub(r"\s*Price:\s*" + re.escape(str(price)) + r"\s*$", "", body).strip()
+        body = f"Price: {price}. {body}"
+    return body
+
+
+def record_kind(it: dict) -> str:
+    """FAQs are answers, not things to show: the model is told so (one was sent to a customer as a property card)."""
+    return " (FAQ: answer from it in your own words; never share it as a card)" if it.get("kind") == "faq" else ""
 
 
 def media_note(it: dict) -> str:
@@ -225,6 +249,10 @@ def keyword_rank(rows: list[dict], words: set[str]) -> list[dict]:
 class KnowledgeCapability(Capability):
     name = "knowledge"
 
+    def _skip(self) -> set:
+        """Record kinds another capability presents: the properties, when the listings search owns them (config_engine/offerings_inventory)."""
+        return set(self.config.get("skip_kinds") or [])
+
     async def _keyword_fallback(self, turn) -> list[dict]:
         """When the smart (meaning-based) search is down - no embedding provider, a quota, an outage - look for the customer's own words
         in the business's records instead of answering "lookup unavailable" (audit HZ-020: real turns went out with no records at all).
@@ -238,6 +266,7 @@ class KnowledgeCapability(Capability):
         except Exception:
             return []
         top_k = self.config.get("top_k", 5)
+        rows = [r for r in rows if r.get("kind") not in self._skip()]
         return rank_by_requirements(keyword_rank(rows, words)[: top_k * 3], turn)[:top_k]
 
     async def _recent(self, turn, have: set) -> list[dict]:
@@ -246,7 +275,7 @@ class KnowledgeCapability(Capability):
         if not ids:
             return []
         rows = (await turn.db.table("knowledge_items").select("id, kind, title, content, data, media, is_active").in_("id", ids).execute()).data or []
-        by_id = {r["id"]: r for r in rows if r.get("is_active", True)}
+        by_id = {r["id"]: r for r in rows if r.get("is_active", True) and r.get("kind") not in self._skip()}
         return [by_id[i] for i in ids if i in by_id]
 
     async def context(self, turn) -> str:
@@ -257,12 +286,15 @@ class KnowledgeCapability(Capability):
             # Ask for more candidates than we show, then rank by what the customer TOLD us (budget, area) before meaning-similarity:
             # meaning-based search cannot do "under ₦200m" and, among 1,000 similar listings, easily ranks another area first.
             params = {"p_embedding": emb, "p_threshold": self.config.get("threshold", 0.30), "p_count": max(top_k * 6, 30), "p_kind": None}
-            items = rank_by_requirements((await turn.db.rpc("match_knowledge", params).execute()).data or [], turn)[:top_k]
+            found = [it for it in (await turn.db.rpc("match_knowledge", params).execute()).data or [] if it.get("kind") not in self._skip()]
+            items = rank_by_requirements(found, turn)[:top_k]
             items = items + await self._recent(turn, {it["id"] for it in items})
         except Exception as e:
             await turn.events.warn("KNOWLEDGE_LOOKUP_FAILED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, error=str(e)[:160])
             items = await self._keyword_fallback(turn)
             if not items:
+                if self._skip():
+                    return "FAQS AND POLICIES: (lookup unavailable — don't quote a policy or fee you can't see; properties are in the PROPERTY SEARCH block)"
                 return "RELEVANT RECORDS: (lookup unavailable — do not state specifics; offer to have a person follow up)"
             items = items + await self._recent(turn, {it["id"] for it in items})
             degraded = True
@@ -271,6 +303,9 @@ class KnowledgeCapability(Capability):
         turn.scratch["knowledge_refs"] = refs
         turn.scratch["knowledge_recent"] = [it["id"] for it in items[:3]]
         if not refs:
+            if self._skip():
+                # the properties are in the search block; "say you'll check" here invited "let me check other areas for you" (demo review, Dec 2026)
+                return "FAQS AND POLICIES: (none matched this message). Everything about properties is in the PROPERTY SEARCH block."
             return "RELEVANT RECORDS: (none matched). Do not invent any; say you'll check, or ask what they're looking for."
         lines = [("RELEVANT RECORDS (verified, but found by KEYWORD because the smart search is down: they may not be the best matches, so "
                   "check each fits what the customer asked before offering it). " if degraded else "RELEVANT RECORDS (verified). ")
@@ -280,7 +315,7 @@ class KnowledgeCapability(Capability):
                  "for this, and never offer photos a record doesn't have."]
         for ref, it in refs.items():
             fit = it.get("_fit")
-            lines.append(f"[{ref}] {guards.record_text(it.get('title', ''), 200)}: {guards.record_text(strip_internal(it.get('content') or ''), 500)} [{media_note(it)}]" + (f" [{fit}]" if fit else ""))
+            lines.append(f"[{ref}] {guards.record_text(it.get('title', ''), 200)}{record_kind(it)}: {guards.record_text(record_body(it), 600)} [{media_note(it)}]" + (f" [{fit}]" if fit else ""))
         return "\n".join(lines)
 
     async def after_turn(self, turn) -> None:
@@ -299,9 +334,14 @@ class KnowledgeCapability(Capability):
 
     def tools(self) -> list[Tool]:
         async def share_item(turn, args: _Share) -> ToolResult:
+            if guards.is_pure_greeting(turn.text):
+                return ToolResult(ok=False, internal_error="not shared: the customer only said hello")      # never an unrequested card on "Hello"
             item = (turn.scratch.get("knowledge_refs") or {}).get(args.ref.strip().upper())
             if not item:
                 return ToolResult(ok=False, internal_error=f"unknown ref {args.ref}")
+            if item.get("kind") == "faq":
+                # an FAQ is an answer, not an offering: "Which locations do you cover?" went to a customer as a property card
+                return ToolResult(ok=False, internal_error=f"{args.ref} is an FAQ, not something to show")
             attrs = dict(turn.contact.get("attributes") or {})
             shared = dict(attrs.get("shared_items") or {})
             last, now = shared.get(item["id"]), self.ctx.clock()
@@ -328,7 +368,7 @@ class KnowledgeCapability(Capability):
                      "asks for its photos/pictures/video/brochure/link, or says yes to seeing it. Never to introduce the business or answer a general question", _Share, share_item, self.name)]
 
     def check_reply(self, turn, reply: str, results: list) -> Optional[str]:
-        if any(r.tool == "share_item" and r.ok for r in results):
+        if any(r.tool in ("share_item", "share_listing") and r.ok for r in results):      # a card really went out (from either search)
             return None
         if any(re.search(p, reply, re.I) for p in CLAIM_PATTERNS):
             cleaned = guards.strip_sentences(reply, CLAIM_PATTERNS)

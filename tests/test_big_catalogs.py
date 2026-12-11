@@ -63,11 +63,14 @@ async def test_listings_are_ranked_by_budget_and_area_and_over_budget_ones_are_l
     w.llm.say("Here are some options")
     await w.send("what do you have for me?")
     system = w.llm.calls[-1]["system"]
-    records = re.findall(r"\[K\d+\] ([^:]+): .*?\[([^\]]*budget[^\]]*)\]\s*$", system, re.M)
-    assert records, system[system.find("RELEVANT RECORDS"):][:1500]
-    first_title, first_fit = records[0]
-    assert first_title.startswith("Lekki") and "in the area they asked for" in first_fit and "within their budget" in first_fit
-    for title, fit in records:
-        price = int(re.search(r"Apartment (\d+)", title).group(1))
-        over = (120 + (price * 7) % 300) > 200 * 1.10
-        assert ("ABOVE their budget" in fit) == over                           # every over-budget listing is labelled as such
+    # properties typed into the configuration are searched like live listings (config_engine/offerings_inventory.py)
+    records = re.findall(r"^\[L\d+\] (.+?) — [^—]+ — (₦[\d,]+)\. (EXACT MATCH[^.]*|CLOSE, NOT EXACT — [^\n]*?)\.", system, re.M)
+    assert records, system[system.find("PROPERTY SEARCH"):][:1500]
+    first_title, _, first_verdict = records[0]
+    assert first_title.startswith("Lekki") and first_verdict.startswith("EXACT")
+    for title, _, verdict in records:
+        n = int(re.search(r"Apartment (\d+)", title).group(1))
+        over = (120 + (n * 7) % 300) > 200
+        assert title.startswith("Lekki")                                       # only the area they asked for
+        assert ("above the ₦200,000,000 budget" in verdict) == over            # every over-budget listing is labelled as such
+        assert not over or (120 + (n * 7) % 300) <= 200 * 1.15                  # and only a little over it is offered at all

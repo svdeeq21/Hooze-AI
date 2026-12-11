@@ -74,7 +74,7 @@ class ConfigLoader:
         if hit and time.monotonic() - hit[0] < self.ttl:
             return hit[1]
         rows = (await self.pdb.table("tenant_configs").select("*").eq("tenant_id", tenant_id).eq("status", "active").order("version", desc=True).limit(1).execute()).data or []
-        cfg = with_current_playbook(RuntimeConfig(**rows[0]["compiled"]), rows[0].get("config")) if rows else None
+        cfg = with_offerings_inventory(with_current_playbook(RuntimeConfig(**rows[0]["compiled"]), rows[0].get("config")), rows[0].get("config")) if rows else None
         self._cache[tenant_id] = (time.monotonic(), cfg)
         return cfg
 
@@ -89,6 +89,26 @@ def with_current_playbook(cfg: RuntimeConfig, business_config: Optional[dict]) -
     except KeyError:
         pack = None
     return cfg.model_copy(update={"playbook": pack.playbook, "intents": pack.intents}) if pack and cfg.playbook is not None else cfg
+
+
+def with_offerings_inventory(cfg: RuntimeConfig, business_config: Optional[dict]) -> RuntimeConfig:
+    """Properties typed into the configuration are searched like live listings (config_engine/offerings_inventory.py). A configuration
+    activated before that existed would only get it at its next activation; like the playbook, the running copy is derived from the stored
+    business configuration instead, so every property client has it now. Clients already on live listings, and non-property clients, are
+    returned unchanged. Any problem reading the stored configuration keeps the compiled one (never a broken turn)."""
+    caps = cfg.capabilities or {}
+    if "listings" in caps or "knowledge" not in caps or not business_config:
+        return cfg
+    try:
+        from hooze.config_engine.offerings_inventory import offerings_listings_caps
+        from hooze.config_engine.schema import BusinessConfig
+        listings = offerings_listings_caps(BusinessConfig.model_validate(business_config), cfg.currency)
+    except Exception:
+        return cfg
+    if not listings:
+        return cfg
+    knowledge = {**caps["knowledge"], "skip_kinds": ["offering"]}
+    return cfg.model_copy(update={"capabilities": {"listings": listings, **{k: (knowledge if k == "knowledge" else v) for k, v in caps.items()}}})
 
 
 TENANT_TTL = 10.0          # seconds a tenant row is cached by the pipeline
@@ -300,8 +320,11 @@ class Pipeline:
             return TurnOutcome("handoff", detail="daily_cap")
 
         hist = await store.recent_messages(conv["id"], cfg.history_window)
-        if hist and hist[-1]["sender_type"] == "contact" and hist[-1]["content"] == text:
-            hist = hist[:-1]                       # the latest message is passed separately in the prompt
+        # the latest message is passed separately in the prompt. A system note saved after it (the assistant taking the chat back after
+        # the team's silence) must not hide it: it was then sent twice, and the "they're back after 3 days" check saw no gap at all.
+        last_said = next((i for i in range(len(hist) - 1, -1, -1) if hist[i].get("sender_type") != "system"), None)
+        if last_said is not None and hist[last_said]["sender_type"] == "contact" and hist[last_said]["content"] == text:
+            hist = hist[:last_said] + hist[last_said + 1:]
         turn.history = hist
 
         # 3) deterministic gates (closed hours, payment pending, ...) — the LLM never sees these turns
@@ -356,6 +379,14 @@ class Pipeline:
                 fixed = cap.check_reply(turn, reply, turn.results)
                 if fixed is not None:
                     reply = fixed
+            # never the same question twice in a row, never a second apology in a row (demo review, Dec 2026: "Why are you asking me twice")
+            again = guards.repeated_questions(reply, turn.history) + guards.repeated_apology(reply, turn.history)
+            if again:
+                await self.events.info("REPLY_REPEAT_REMOVED", tenant_id=tid, trace_id=trace, n=len(again))
+                kept = guards.without(reply, again)
+                listings = caps.get("listings")
+                walk = listings.takeover_text(turn) if listings and hasattr(listings, "takeover_text") else None
+                reply = kept if guards.has_words(kept) else (walk or reply)
             if not guards.has_words(reply) and not execution.results:
                 await self.events.warn("REPLY_EMPTY_REPLACED", tenant_id=tid, trace_id=trace, preview=(reply or "")[:40])
                 reply = "Sorry — could you tell me a bit more about what you need?"
@@ -421,7 +452,8 @@ class Pipeline:
             return
         changed = bool(seen) and not guards.same_business(seen, biz)
         if changed:
-            attrs = {k: v for k, v in attrs.items() if k not in ("slots", "recent_items")}
+            # the property search they ran (listing_req / listing_mem) and how far the questions got are about the old business too
+            attrs = {k: v for k, v in attrs.items() if k not in ("slots", "recent_items", "listing_req", "listing_mem", "qual_progress")}
             if conv.get("summary"):
                 await store.set_conversation(conv["id"], summary="")
                 conv["summary"] = ""

@@ -176,7 +176,66 @@ def history_line(text: str) -> str:
 
 
 def strip_sentences(text: str, patterns: list[str]) -> str:
-    """Drop sentences that match any pattern (used to remove unearned 'I've sent it' claims)."""
-    parts = re.split(r"(?<=[.!?])\s+", text.strip())
-    kept = [p for p in parts if not any(re.search(pat, p, re.I) for pat in patterns)]
-    return " ".join(kept).strip()
+    """Drop sentences that match any pattern (used to remove unearned 'I've sent it' claims). The rest keeps its layout (lines, bullets)."""
+    return without(text, [p for p in _sentences(text) if any(re.search(pat, p, re.I) for pat in patterns)])
+
+
+_STOP = frozenset("""a an the and or to of for in on at is are was be you your yours we our i me my it this that these those do does did would could can will
+should please just so then there here what which who when where how any some with about like want see get have has had""".split())
+_APOLOGY = re.compile(r"\b(sorry|apologi[sz]e|apologies|my bad|pardon me)\b", re.I)
+
+
+_SPLIT = re.compile(r"(?<=[.!?])[ \t]+|[ \t]*\n\s*")
+
+
+def _sentences(text: str) -> list[str]:
+    """Sentences, and every line on its own: a bullet list with no full stops is several items, never one long "sentence"."""
+    return [p.strip() for p in _SPLIT.split((text or "").strip()) if p.strip()]
+
+
+def _content_words(text: str) -> set:
+    return {w for w in re.findall(r"[a-z0-9']+", (text or "").lower()) if w not in _STOP and len(w) > 1}
+
+
+def repeated_questions(reply: str, history: list[dict], last_n: int = 3) -> list[str]:
+    """Questions in the reply that the assistant already asked in one of its last few messages. Customers named it ("Why are you asking me
+    twice", "You are too eager", demo review Dec 2026): after pushback the assistant apologised and asked the same thing three more times."""
+    bots = [m.get("content") or "" for m in history if m.get("sender_type") == "bot"][-last_n:]
+    asked = [_content_words(q) for b in bots for q in _sentences(b) if q.rstrip().endswith("?")]
+    out = []
+    for q in _sentences(reply):
+        if not q.rstrip().endswith("?"):
+            continue
+        w = _content_words(q)
+        if len(w) >= 2 and any(len(w & a) / max(1, min(len(w), len(a))) >= 0.75 for a in asked if a):
+            out.append(q)
+    return out
+
+
+def repeated_apology(reply: str, history: list[dict]) -> list[str]:
+    """Apology sentences when the assistant's previous message apologised too: one apology is polite, a string of them is a loop."""
+    last = next((m.get("content") or "" for m in reversed(history) if m.get("sender_type") == "bot"), "")
+    if not _APOLOGY.search(last):
+        return []
+    return [s for s in _sentences(reply) if _APOLOGY.search(s) and len(_content_words(s)) <= 12]
+
+
+def without(text: str, sentences: list[str]) -> str:
+    """The text minus these sentences, with its layout kept: line breaks and bullets stay where they were (the live check, Dec 2026, got a
+    three-option list back as one run-on line after a repeated question was removed)."""
+    out = text or ""
+    for s in sentences:
+        s = (s or "").strip()
+        i = out.find(s) if s else -1
+        if i >= 0:
+            out = out[:i] + out[i + len(s):]
+    lines, blank = [], False
+    for line in out.splitlines():
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if line and not re.search(r"\w", line) and lines:
+            lines[-1 if lines[-1] else -2] += " " + line          # a lone "😊" left behind goes back with the text before it
+        elif line:
+            lines.append(line); blank = False
+        elif lines and not blank:
+            lines.append(""); blank = True
+    return "\n".join(lines).strip()

@@ -83,7 +83,8 @@ async def _inventory(c, tenant_id: str) -> tuple[Optional[Inv], Any]:
     """The agency's listings vocabulary (categories, types, details) from its ACTIVE configuration, or None if it has no listings capability."""
     cfg = await c.configs.load_active(tenant_id)
     caps = (getattr(cfg, "capabilities", None) or {}) if cfg else {}
-    return (Inv.from_config(caps["listings"], cfg.currency) if "listings" in caps else None), cfg
+    live = "listings" in caps and caps["listings"].get("source") != "offerings"      # properties searched from the configuration: no feed
+    return (Inv.from_config(caps["listings"], cfg.currency) if live else None), cfg
 
 
 async def _read_json(request: Request) -> tuple[bytes, Any]:

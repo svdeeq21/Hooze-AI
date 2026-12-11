@@ -40,6 +40,12 @@ def realestate_config(**over) -> BusinessConfig:
     return bc
 
 
+def knowledge_config(**over) -> BusinessConfig:
+    """The same agency with its properties searched as plain records (K refs, share_item): the search every catalogue that is not a set of
+    properties uses (a clinic's services, a school's courses). Property offerings are otherwise searched like live listings."""
+    return realestate_config(**{"inventory": Inventory(match_offerings=False), **over})
+
+
 def food_config(**over) -> BusinessConfig:
     box = Offering(name="Loaded Potato Box", description="Crispy potato wedges loaded with your choices", price_minor=3_500_00, option_groups=[
         OptionGroup(name="Size", selection="single", required=True, options=[OptionChoice(name="Regular"), OptionChoice(name="Large", price_minor=1_000_00)]),
@@ -122,6 +128,11 @@ async def make_world(bc: BusinessConfig, *, tenant_name: str = "acme", db: FakeD
 @pytest.fixture
 async def re_world() -> World:
     return await make_world(realestate_config())
+
+
+@pytest.fixture
+async def kb_world() -> World:
+    return await make_world(knowledge_config())
 
 
 @pytest.fixture

@@ -8,8 +8,8 @@ returns a placeholder). Per customer message:
 
   * understanding  - did the code pick up the area, kind, budget and bedrooms the customer gave? (compared with what the generator meant)
   * honesty        - is the number of exact matches the assistant is given the same as an independent brute-force search of the stock?
-  * guidance       - when nothing fits: is there a general picture (same area at a higher budget, the same within budget elsewhere, ...),
-                     and does it avoid naming any listing?
+  * guidance       - when nothing fits: are the closest REAL options named (2-3, in the market they asked for), with a general picture
+                     (same area at a higher budget, the same within budget elsewhere, ...) that names no listing itself?
   * plenty         - with many matches: a one-line summary and a few varied ones, not a wall of listings
   * size           - the search block stays bounded whether an area has 8 or 150 listings
   * speed          - time per message with many customers at once. Our code only: the database and the model are in memory here, so in
@@ -583,10 +583,19 @@ def analyse(res: dict, samples: int) -> str:
             e2e[0] += (n_engine > 0) == (len(oracle(stock, st.want)) > 0)
         if n_engine == 0 and mine is not None:
             guide["no exact match"] += 1
-            has = "WHAT IS AVAILABLE INSTEAD" in st.block or "NOTHING CLOSE" in st.block
-            guide["given a picture or a plain 'nothing close'"] += has
+            has = "CLOSEST WE HAVE" in st.block or "NOTHING CLOSE" in st.block
+            guide["given the closest REAL options or a plain 'nothing close'"] += has
             if not has:
-                guide_miss.append(f"{st.text!r}: no general picture in the block")
+                guide_miss.append(f"{st.text!r}: no closest options in the block")
+            closest = st.block.split("CLOSEST WE HAVE", 1)[1].split("THE GENERAL PICTURE", 1)[0].split("HOW TO ANSWER", 1)[0] if "CLOSEST WE HAVE" in st.block else ""
+            lines = [x for x in closest.splitlines() if re.match(r"\[L\d+\]", x.strip())]
+            if lines:
+                guide["  ...named (2-3 options)"] += 1 <= len(lines) <= 3
+                other = {"rent": "for sale", "sale": "for rent"}.get(mine.category or "")
+                if other and any(other in x for x in lines):
+                    guide_miss.append(f"{st.text!r}: a closest option from the other market ({other})")
+                else:
+                    guide["  ...all in the market they asked for"] += 1
             if mine.budget and [l for l in oracle(stock, mine, drop="price") if l["price_minor"] > mine.budget * 100]:
                 guide["expected 'higher budget' line"] += 1
                 if "at a higher budget" in st.block:
@@ -599,7 +608,7 @@ def analyse(res: dict, samples: int) -> str:
                     guide["  ...present "] += 1
                 else:
                     guide_miss.append(f"{st.text!r}: the same thing exists within budget elsewhere, but no 'other areas' line")
-            inst = st.block.split("WHAT IS AVAILABLE INSTEAD", 1)[1] if "WHAT IS AVAILABLE INSTEAD" in st.block else ""
+            inst = st.block.split("THE GENERAL PICTURE", 1)[1].split("HOW TO ANSWER", 1)[0] if "THE GENERAL PICTURE" in st.block else ""
             if inst:
                 hit = [t for t in titles if t in inst] + REF_RE.findall(inst)
                 if hit:
@@ -691,7 +700,7 @@ def analyse(res: dict, samples: int) -> str:
 
 
 # ── --live-model: read what the REAL model said ─────────────────────────────────
-INTERNAL = re.compile(r"\[L\d+\]|EXACT MATCH|CLOSE, NOT EXACT|PROPERTY SEARCH|WHAT IS AVAILABLE INSTEAD|GENERAL PICTURE|HOW TO ANSWER|NOT SAID which"
+INTERNAL = re.compile(r"\[L\d+\]|EXACT MATCH|CLOSE, NOT EXACT|PROPERTY SEARCH|CLOSEST WE HAVE|GENERAL PICTURE|HOW TO ANSWER|HOW TO LEAD|NOT SAID which"
                       r"|AREA WITH NO RECORDS|CUSTOMER WANTS|MATCHES \(", re.I)
 _MONEY = re.compile(r"(?:₦|\bN|\bNGN\s?)(\d[\d,]*(?:\.\d+)?)\s*(m\b|million|mil\b|k\b|thousand|b\b|bn\b|billion)?"
                     r"|(\d[\d,]*(?:\.\d+)?)\s*(million|m\b|bn\b|billion)(?:\s*naira)?", re.I)
@@ -785,7 +794,7 @@ def live_report(res: dict, live) -> str:
         out += [f"### {c.scenario.replace('_', ' ')}", ""]
         for st in c.steps:
             out.append(f"**Customer:** {st.text}  ")
-            head = [ln for ln in st.block.splitlines() if ln.startswith(("CUSTOMER WANTS", "MATCHES", "AREA WITH NO RECORDS", "NOT SAID", "WHAT IS AVAILABLE", "AT LEAST", "NOTHING CLOSE"))
+            head = [ln for ln in st.block.splitlines() if ln.startswith(("CUSTOMER WANTS", "MATCHES", "AREA WITH NO RECORDS", "NOT SAID", "CLOSEST WE HAVE", "AT LEAST", "NOTHING CLOSE"))
                     or re.match(r"\d+ EXACT MATCHES", ln)]
             if head:
                 out.append("*Search:* " + " · ".join(h.split(" — ")[0].split(". ")[0][:140] for h in head) + "  ")

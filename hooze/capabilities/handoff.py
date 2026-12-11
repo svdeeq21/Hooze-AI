@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from hooze.capabilities.base import Capability, GateResult, StaffCommand, register
 from hooze.kernel.db import first
+from hooze.runtime import guards
 from hooze.runtime.actions import Tool
 from hooze.runtime.models import ToolResult
 
@@ -84,6 +85,23 @@ async def set_ai_paused(db, contact_id: str, paused: bool, *, conversation_id: O
 
 class _NoArgs(BaseModel):
     reason: str = ""
+
+
+class _Note(BaseModel):
+    note: str
+
+
+# Why the model handed chats over in the demo review (Dec 2026), none of which needed a person: "Customer wants property images", "wants a
+# 4-bedroom rental, which is not available in current listings", "wants to proceed with finding a 4-bedroom bungalow within ₦4 million in
+# nearby areas". Each one paused the assistant, and the customer waited for a person who had nothing more to offer than the list.
+ASSISTANT_CAN = re.compile(r"\b(photos?|pictures?|images?|videos?|details?|brochures?|price|not (currently )?available|unavailable|no (exact |suitable |matching )?"
+                           r"(match|listing|property|properties|option)|don'?t have|do not have|nothing (that )?(matches|fits)|(find|finding|search|searching|look(ing)? for)\b|"
+                           r"nearby|surrounding|other areas?|within .{0,20}budget|budget|bedroom|proceed with (the |their |a |his |her )?(request|search|finding))", re.I)
+UPSET = re.compile(r"\b(upset|angry|frustrat\w*|complain\w*|annoy\w*|rude|scam\w*|fraud|refund|dispute|lawyer|legal action|threat\w*|insult\w*)\b", re.I)
+ASKED_FOR_PEOPLE = re.compile(r"\b(human|person|agent|someone|somebody|representative|manager|your team|the team|staff|call me|phone call|call you|whatsapp call)\b", re.I)
+HANDOVER_TALK = [r"\b(connect(ing)?|put(ting)?|hand(ing)?|pass(ing)?|forward(ing)?|transfer(ring)?|escalat\w*|refer(ring)?|bring(ing)? in)\b.{0,60}\b(team|agent|colleague|person|human|someone|manager|specialist)\b",
+                 r"\b(team|agent|colleague|someone|specialist)\b.{0,50}\b(will|'ll|is going to)\b.{0,40}\b(reach out|contact|get back|call|message|follow up|be in touch|assist)\b"]
+MAX_NOTES_PER_DAY = 3
 
 
 @register
@@ -163,12 +181,66 @@ class HandoffCapability(Capability):
             return GateResult(reply=f"Of course — I'm bringing in {self._who()} now. They'll message you shortly.")
         return None
 
+    async def note_for_team(self, turn, note: str) -> bool:
+        """Tell the team something WITHOUT handing the chat over: the assistant keeps the conversation going. Recorded in the chat (the portal
+        shows it), sent to the staff numbers, and on the lead. At most MAX_NOTES_PER_DAY per chat, never the same note twice."""
+        text = " ".join((note or "").split())[:300]
+        if not text:
+            return False
+        since = (turn.now - timedelta(hours=24)).isoformat()
+        try:
+            recent = [m for m in (await turn.db.table("messages").select("content, meta, created_at").eq("conversation_id", turn.conversation["id"])
+                                  .eq("sender_type", "system").gte("created_at", since).execute()).data or [] if (m.get("meta") or {}).get("kind") == "team_note"]
+        except Exception:
+            recent = []
+        if len(recent) >= MAX_NOTES_PER_DAY or any((m.get("content") or "").endswith(text) for m in recent):
+            return False
+        await turn.db.table("messages").insert({"conversation_id": turn.conversation["id"], "direction": "outbound", "sender_type": "system",
+                                                "content": f"Note for the team: {text}", "content_type": "system", "meta": {"kind": "team_note"}}).execute()
+        await turn.events.info("TEAM_NOTE", tenant_id=turn.tenant_id, trace_id=turn.trace_id, ref_type="conversation", ref_id=turn.conversation["id"])
+        name = turn.contact.get("display_name") or "Unknown"
+        await self.ctx.outbox.notify_staff(f"📝 {name} — +{turn.contact['phone']}\n{text}\n(For your information: the assistant is still handling this chat. "
+                                           f"Reply PAUSE {turn.contact['phone']} to take over.)")
+        leads = (turn.capabilities or {}).get("leads")
+        if leads and hasattr(leads, "on_team_note"):
+            await leads.on_team_note(turn, text)
+        return True
+
+    def _customer_wants_people(self, turn, reason: str) -> bool:
+        return bool(ASKED_FOR_PEOPLE.search(turn.text or "") or UPSET.search(turn.text or "") or UPSET.search(reason or ""))
+
+    def check_reply(self, turn, reply: str, results: list) -> Optional[str]:
+        """A hand-off that was turned into a team note: the reply must not tell the customer a person is taking over."""
+        if not turn.scratch.get("handoff_downgraded"):
+            return None
+        cleaned = guards.strip_sentences(reply, HANDOVER_TALK)
+        if cleaned == reply.strip():
+            return None
+        if guards.has_words(cleaned):
+            return cleaned
+        listings = (turn.capabilities or {}).get("listings")
+        return (listings.takeover_text(turn) if listings and hasattr(listings, "takeover_text") else None) or \
+            "I can help you with that right here. Tell me a little more about what matters most to you, and I'll show you the best options we have."
+
     def tools(self) -> list[Tool]:
         async def request_human(turn, args: _NoArgs) -> ToolResult:
+            if not self._customer_wants_people(turn, args.reason) and ASSISTANT_CAN.search(args.reason or ""):
+                # the assistant can do this itself (show photos, the closest options): the team is told, the chat is NOT paused
+                await self.note_for_team(turn, args.reason)
+                turn.scratch["handoff_downgraded"] = True
+                await turn.events.info("HANDOFF_DOWNGRADED", tenant_id=turn.tenant_id, trace_id=turn.trace_id, reason=(args.reason or "")[:160])
+                return ToolResult(ok=False, internal_error="not handed over: the assistant can do this itself; the team was sent a note")
             await self.escalate(turn, args.reason or "HUMAN_REQUESTED_BY_MODEL")
             return ToolResult(message=f"Understood — I'm bringing in {self._who()} to help you directly. They'll message you shortly.")
-        return [Tool("request_human", "hand the conversation to a person: ONLY if the customer asks for a person, is upset, or needs something no tool can do. "
-                     "Never to show details, photos, prices or links you can share yourself (use share_item)", _NoArgs, request_human, self.name)]
+
+        async def note_for_team(turn, args: _Note) -> ToolResult:
+            return ToolResult(data={"noted": await self.note_for_team(turn, args.note)})
+
+        return [Tool("request_human", "hand the conversation to a person (this PAUSES you): ONLY if the customer asks for a person, is upset, or needs "
+                     "something no tool can do (a negotiation, a complaint). Never to show details, photos, prices or links (share them yourself), and "
+                     "never because we don't have what they want: then walk them through the closest options we do have", _NoArgs, request_human, self.name),
+                Tool("note_for_team", "tell the team something worth knowing WITHOUT handing over (you keep helping): a need we can't meet today, a special "
+                     "request, a strong lead. Say nothing to the customer about it unless they asked", _Note, note_for_team, self.name)]
 
     def staff_commands(self) -> list[StaffCommand]:
         async def _set(match: re.Match, actor: str, paused: bool) -> str:

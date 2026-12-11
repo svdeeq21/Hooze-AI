@@ -66,7 +66,7 @@ async def test_no_exact_match_is_said_plainly_with_close_options_and_their_diffe
     w.llm.say("ok")
     await w.send("I need a 3 bedroom flat for rent in Yaba under 3m")
     s = search_block(system(w))
-    assert "MATCHES (0 exact" in s
+    assert "MATCHES: none exact" in s and "CLOSEST WE HAVE" in s
     line = next(l for l in s.splitlines() if "2-Bed Flat, Alagomeji" in l)
     assert "CLOSE, NOT EXACT" in line and "2 bedrooms (asked for 3+)" in line
     assert "A CLOSE one is never 'a match'" in system(w)

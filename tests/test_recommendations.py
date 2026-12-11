@@ -54,7 +54,11 @@ def block(w) -> str:
 
 
 def instead(w) -> str:
-    return block(w).split("WHAT IS AVAILABLE INSTEAD", 1)[1].split("HOW TO ANSWER", 1)[0]
+    return block(w).split("THE GENERAL PICTURE", 1)[1].split("HOW TO ANSWER", 1)[0]
+
+
+def closest(w) -> str:
+    return block(w).split("CLOSEST WE HAVE", 1)[1].split("THE GENERAL PICTURE", 1)[0]
 
 
 async def test_land_in_kuje_for_50m_gets_the_honest_picture_of_what_kuje_and_its_neighbours_offer(abuja):
@@ -82,6 +86,11 @@ async def test_land_in_kuje_for_50m_gets_the_honest_picture_of_what_kuje_and_its
         assert l["title"] not in pic and l["ref"] not in pic
     assert "₦1.5m" not in pic and "flat" not in pic
     assert "HOW TO ANSWER" in b and "ONE question" in b
+    # ...and the closest REAL plots are named, nearest first: next door within budget, then the cheapest in Kuje itself (demo review, Dec 2026)
+    near = re.findall(r"\[L\d\] ([^—]+) —", closest(w))
+    assert [t.strip() for t in near[:2]] == ["Half Plot, Gwagwalada", "Dry Land, Kuje Extension"] and len(near) == 3
+    assert "close to Kuje rather than in it" in closest(w) and "about 40% above the ₦50m budget" in closest(w)
+    assert "Never offer to search" not in b and "NEVER offer to search, look around, check other or surrounding areas" in b
 
 
 async def test_an_exact_match_means_no_overview_and_plenty_of_matches_means_a_summary_and_variety(abuja):
@@ -89,7 +98,7 @@ async def test_an_exact_match_means_no_overview_and_plenty_of_matches_means_a_su
     w.llm.say("Here you go.")
     await w.send("I want to buy land in Lugbe, up to 50 million")
     b = block(w)
-    assert "WHAT IS AVAILABLE INSTEAD" not in b and "(2 exact" in b
+    assert "CLOSEST WE HAVE" not in b and "THE GENERAL PICTURE" not in b and "(2 exact" in b
     # forty houses in Gwarinpa: the assistant gets the whole picture in one line and four different ones to show
     rnd = random.Random(7)
     kinds = [("terrace", 3), ("semi-detached", 4), ("detached", 5), ("flat", 3)]
@@ -144,11 +153,11 @@ def test_the_overview_stays_the_same_size_with_10_or_500_records_in_the_area():
     assert max(sizes) < 2 * min(sizes) and max(sizes) < 2500
 
 
-def test_nothing_close_at_all_is_said_plainly():
+def test_nothing_close_at_all_gives_no_picture_and_no_options():
     inv = Inv.from_config(REAL_ESTATE_INVENTORY.model_dump(), "NGN")
     req = {**empty_req(), "category": "sale", "locations": ["kuje"], "max_price_minor": 5_000_000_00}
-    out = recommend.no_match_block([], req, inv, describe=lambda r, i: "a house in Kuje")
-    assert len(out) == 1 and out[0].startswith("NOTHING CLOSE") and "a house in Kuje" in out[0]
+    assert recommend.no_match_block([], req, inv, describe=lambda r, i: "a house in Kuje") == []
+    assert recommend.closest_options([], req, inv) == []
 
 
 def test_variety_picks_different_kinds_and_prices_but_keeps_the_best_first():
@@ -175,7 +184,7 @@ def test_within_budget_the_better_use_of_the_budget_and_a_record_with_photos_ran
 
 # ── what the lead simulation (scripts/simulate_leads.py) found, now fixed ───────────────────────────────────────────────
 def matches_only(w) -> str:
-    return block(w).split("WHAT IS AVAILABLE INSTEAD", 1)[0]
+    return block(w).split("THE GENERAL PICTURE", 1)[0]
 
 
 async def test_buy_or_rent_unsaid_follows_the_kind_or_the_budget_and_the_assistant_is_told(abuja):
@@ -225,7 +234,7 @@ async def test_an_area_with_no_records_is_kept_and_nothing_elsewhere_is_called_e
     assert 'call the areas below "other areas", never "nearby"' in b
     assert ("land within ₦60m in other areas (none of these is known to be near Idu: don't call them nearby): Lugbe: 2, from ₦30m; "
             "Gwagwalada: 1, from ₦40m") in instead(w)       # more choice first (neither is next to Idu), and never called "nearby"
-    assert "Call an area nearby only if it is marked (nearby) above" in block(w)
+    assert "call an area nearby only if it is marked (nearby) here" in block(w)
 
 
 def test_only_a_capitalised_unknown_place_counts_as_one():
@@ -281,10 +290,10 @@ def test_families_come_from_the_preset_for_an_inventory_saved_without_them_and_n
 
 def test_a_title_s_types_follow_an_edited_vocabulary():
     inv = Inv.from_config(REAL_ESTATE_INVENTORY.model_dump(), "NGN")
-    rec = {"title": "4-Bed Maisonette, Jabi", "item_type": None}
+    rec = {"title": "4-Bed Cottage, Jabi", "item_type": None}
     assert listing_types(rec, inv) == []
     edited = REAL_ESTATE_INVENTORY.model_dump()
-    edited["item_types"]["duplex"] = [*edited["item_types"]["duplex"], "maisonette"]
+    edited["item_types"]["duplex"] = [*edited["item_types"]["duplex"], "cottage"]
     assert listing_types(rec, Inv.from_config(edited, "NGN")) == ["duplex"]         # cached by the vocabulary's content, so never stale
 
 

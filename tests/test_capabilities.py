@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from hooze.capabilities.knowledge import KnowledgeDoc, render_card, sync_documents
-from tests.conftest import CUSTOMER, STAFF, make_world, realestate_config
+from tests.conftest import CUSTOMER, STAFF, knowledge_config, make_world, realestate_config
 from tests.fakes import bow_embed
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -23,37 +23,37 @@ async def test_activation_seeded_embedded_knowledge_including_media_types(re_wor
     assert {m["type"] for m in maitama["media"]} == {"image", "video"} and maitama["data"]["price"] == "₦150,000,000"
 
 
-async def test_retrieval_puts_the_relevant_record_in_context_by_short_ref_never_uuid(re_world):
-    w = re_world
+async def test_retrieval_puts_the_relevant_record_in_context_by_short_ref_never_uuid(kb_world):
+    w = kb_world
     await w.send("do you have the Jabi Lakeside Flat 2 bedroom serviced")
     system = w.llm.calls[0]["system"]
     assert re.search(r"\[K\d\] Jabi Lakeside Flat", system) and not UUID_RE.search(system) and not UUID_RE.search(w.llm.calls[0]["prompt"])
 
 
-async def test_nothing_relevant_tells_the_model_not_to_invent(re_world):
-    w = re_world
+async def test_nothing_relevant_tells_the_model_not_to_invent(kb_world):
+    w = kb_world
     await w.send("quantum chromodynamics zzz")
     assert "(none matched)" in w.llm.calls[0]["system"] and "Do not invent" in w.llm.calls[0]["system"]
 
 
-async def test_embedding_outage_degrades_safely(re_world):
+async def test_embedding_outage_degrades_safely(kb_world):
     # audit HZ-020: the smart search being down no longer means "no records": the customer's own words are looked up instead, and the
     # prompt says these were found by keyword. Words that match nothing still give "lookup unavailable" (nothing invented).
-    w = re_world
+    w = kb_world
     w.llm.embed_fail = True
     out = await w.send("tell me about Jabi")
     system = w.llm.calls[0]["system"]
     assert out.status == "replied" and "found by KEYWORD" in system and re.search(r"\[K1\] Jabi Lakeside Flat", system)
     assert {"KNOWLEDGE_LOOKUP_FAILED", "KNOWLEDGE_KEYWORD_FALLBACK"} <= set(w.sink.names())
-    fresh = await make_world(realestate_config())                       # a new chat (earlier messages also count as search words)
+    fresh = await make_world(knowledge_config())                        # a new chat (earlier messages also count as search words)
     fresh.llm.embed_fail = True
     out = await fresh.send("quantum chromodynamics zzz")
     assert out.status == "replied" and "lookup unavailable" in fresh.llm.calls[-1]["system"]
 
 
-async def test_share_item_renders_the_card_from_the_verified_record_and_sends_media(re_world):
+async def test_share_item_renders_the_card_from_the_verified_record_and_sends_media(kb_world):
     """pd hallucinated listing details; now the LLM only picks a ref, the backend supplies every fact."""
-    w = re_world
+    w = kb_world
     w.llm.say("Here's a lovely one, only ₦5,000!", ("share_item", {"ref": "K1"}))
     await w.send("Jabi Lakeside Flat 2 bedroom serviced")
     card = next(t for t in w.replies() if "Jabi Lakeside Flat" in t)
@@ -63,17 +63,17 @@ async def test_share_item_renders_the_card_from_the_verified_record_and_sends_me
     assert w.db.rows("conversations")[0]["state"] == "PRESENTING"
 
 
-async def test_hallucinated_ref_sends_nothing(re_world):
-    w = re_world
+async def test_hallucinated_ref_sends_nothing(kb_world):
+    w = kb_world
     w.llm.say("Sending it now!", ("share_item", {"ref": "K9"}))
     await w.send("Jabi flat")
     assert w.adapter.media == [] and not any(t.startswith("*") for t in w.replies())
 
 
 @pytest.mark.parametrize("claim", ["I've sent you the details and photos.", "Here are the details of the flat."])
-async def test_unearned_sent_claim_is_removed(re_world, claim):
+async def test_unearned_sent_claim_is_removed(kb_world, claim):
     """pd _reply_claims_listing_sent: 'I've sent the photos' when nothing was sent."""
-    w = re_world
+    w = kb_world
     w.llm.say(f"Great taste. {claim}")
     await w.send("Jabi flat")
     reply = w.last_reply()
@@ -81,8 +81,8 @@ async def test_unearned_sent_claim_is_removed(re_world, claim):
     assert "Great taste." in reply
 
 
-async def test_sent_claim_is_kept_when_the_item_really_was_shared(re_world):
-    w = re_world
+async def test_sent_claim_is_kept_when_the_item_really_was_shared(kb_world):
+    w = kb_world
     w.llm.say("I've sent you the details and photos.", ("share_item", {"ref": "K1"}))
     await w.send("Jabi Lakeside Flat 2 bedroom serviced")
     assert "I've sent you the details" in w.last_reply()

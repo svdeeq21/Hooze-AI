@@ -147,9 +147,11 @@ class BookingCapability(Capability):
                                   message=f"Done — I've updated your {label} request for *{args.subject}* to {args.preferred_time}. "
                                           f"The team will confirm the exact slot with you shortly.")
             try:
-                row = (await turn.db.table("bookings").insert({**row_in, **({"listing_id": listing["id"]} if listing else {})}).execute()).data[0]
+                # a property from the configuration has no listings-table row to link (config_engine/offerings_inventory): its title is the subject
+                linked = listing and not listing.get("virtual")
+                row = (await turn.db.table("bookings").insert({**row_in, **({"listing_id": listing["id"]} if linked else {})}).execute()).data[0]
             except Exception:
-                if not listing:
+                if not linked:
                     raise
                 row = (await turn.db.table("bookings").insert(row_in).execute()).data[0]      # migration 0011 not applied: book without the link
             args.subject = subject
